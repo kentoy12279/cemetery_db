@@ -1,0 +1,7 @@
+<?php
+// PHP Error Log - Cemetery Records Management System
+// Errors will be automatically logged here
+// Date: <?php echo date('Y-m-d H:i:s'); ?>
+// ========================================
+?>
+

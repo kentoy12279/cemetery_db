@@ -1,0 +1,21 @@
+{
+    "name": "lgu/cemetery-system",
+    "description": "Cemetery Records and Payment Management System for Local Government Units",
+    "type": "project",
+    "require": {
+        "php": ">=7.4",
+        "phpmailer/phpmailer": "^7.0",
+        "twilio/sdk": "^8.11",
+        "phpoffice/phpspreadsheet": "^1.29"
+    },
+    "autoload": {
+        "psr-4": {
+            "CemeterySystem\\": "config/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "7.4"
+        }
+    }
+}
