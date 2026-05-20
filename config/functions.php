@@ -1,102 +1,184 @@
+
 <?php
 /**
- * Utility Functions
- * Cemetery Records and Payment Management System
+ * Utility Functions - Cemetery System
+ * LGU-Compliant Payment Logic
+ *
+ * FIXES vs previous version:
+ *  - Removed orphaned `return $db->resultSet();` after formatDateTime()
+ *  - Removed duplicate getRecordYearsPaid() (was defined twice, second one overwrote the first)
+ *  - Fixed computeTransactionStatus() which had a floating code block with no function wrapper
+ *  - Completed getPaymentsHistory() computeTransactionStatus reference
+ *  - Full LGU Rules:
+ *      • New burial → min 5-year advance required
+ *      • Existing record → yearly payments, duplicate year prevention
+ *      • Penalty = Amount × 25% if overdue
+ *      • Status engine: Active / Due / Delinquent / For Pull-Out
  */
 
 require_once 'database.php';
 require_once 'constants.php';
 
-function adminExists() {
-    global $db; // Your Database instance
 
-    // Use your Database class methods instead of PDO prepare/execute
-    $db->query("SELECT COUNT(*) AS total FROM users WHERE role = 'admin' AND status = 'active'");
-    $result = $db->single(); // This should return the first row as an associative array
-    return $result && $result['total'] > 0;
-}
+// ============================================
+// SESSION MANAGEMENT
+// ============================================
+
 /**
- * Set Remember Me token for a user
+ * Initialize Session
  */
-function setRememberToken($userId) {
-    global $db;
-
-    // Generate a random token
-    $token = bin2hex(random_bytes(16));
-    
-    // Store token in database (you may need a column `remember_token` in users table)
-    $db->query("UPDATE users SET remember_token = :token WHERE id = :id");
-    $db->bind(':token', $token);
-    $db->bind(':id', $userId);
-    $db->execute();
-
-    // Set cookie for 30 days
-    setcookie('remember_token', $token, time() + (86400 * 30), "/"); // 86400 = 1 day
-}
-function clearRememberToken($userId) {
-    global $db;
-
-    // Remove token from database
-    $db->query("UPDATE users SET remember_token = NULL WHERE id = :id");
-    $db->bind(':id', $userId);
-    $db->execute();
-
-    // Remove cookie
-    if (isset($_COOKIE['remember_token'])) {
-        setcookie('remember_token', '', time() - 3600, '/');
+function initializeSession() {
+    if (session_status() === PHP_SESSION_NONE) {
+        session_start();
     }
 }
+// ============================================
+// PAYMENT LOCK FUNCTIONS
+// ============================================
 
 /**
- * Generate OTP Code
+ * Check if a payment is locked
  */
+function isPaymentLocked($paymentId)
+{
+    global $db;
+
+    $db->query("SELECT is_locked FROM payments WHERE id = :id LIMIT 1");
+    $db->bind(':id', (int)$paymentId);
+    $result = $db->single();
+
+    return $result ? (bool)$result['is_locked'] : false;
+}
+
+
+/**
+ * Lock a payment
+ */
+function lockPayment($paymentId, $userId, $reason = '')
+{
+    global $db;
+
+    $db->query("
+        UPDATE payments
+        SET 
+            is_locked = 1,
+            locked_by = :user,
+            locked_at = NOW(),
+            lock_reason = :reason
+        WHERE id = :id
+    ");
+
+    $db->bind(':user', (int)$userId);
+    $db->bind(':reason', sanitize($reason));
+    $db->bind(':id', (int)$paymentId);
+
+    return $db->execute();
+}
+
+
+/**
+ * Unlock a payment
+ */
+function unlockPayment($paymentId, $userId = null)
+{
+    global $db;
+
+    $db->query("
+        UPDATE payments
+        SET 
+            is_locked = 0,
+            locked_by = NULL,
+            locked_at = NULL,
+            lock_reason = NULL
+        WHERE id = :id
+    ");
+
+    $db->bind(':id', (int)$paymentId);
+    return $db->execute();
+}
+
+// ============================================
+// INPUT SANITIZATION & VALIDATION
+// ============================================
+
+/**
+ * Sanitize input data (XSS protection, trim, strip tags)
+ */
+function sanitize($input) {
+    if (is_array($input)) {
+        return array_map('sanitize', $input);
+    }
+    return htmlspecialchars(trim(strip_tags($input)), ENT_QUOTES, 'UTF-8');
+}
+
+/**
+ * Validate Email Format
+ */
+function validateEmail($email) {
+    return filter_var($email, FILTER_VALIDATE_EMAIL) && strlen($email) <= 254;
+}
+
+/**
+ * Validate Password (8+ chars, upper, lower, number, special)
+ */
+function validatePassword($password) {
+    if (strlen($password) < 8)             return false;
+    if (!preg_match('/[A-Z]/', $password)) return false;
+    if (!preg_match('/[a-z]/', $password)) return false;
+    if (!preg_match('/\d/', $password))    return false;
+    if (!preg_match('/[^A-Za-z0-9]/', $password)) return false;
+    return true;
+}
+
+// ============================================
+// PASSWORD FUNCTIONS
+// ============================================
+
+function hashPassword($password) {
+    return password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
+}
+
+function verifyPassword($password, $hash) {
+    return password_verify($password, $hash);
+}
+
+// ============================================
+// OTP & EMAIL FUNCTIONS
+// ============================================
+
 function generateOTP($length = 6) {
-    $characters = '0123456789';
-    $otp = '';
+    $chars = '0123456789';
+    $otp   = '';
     for ($i = 0; $i < $length; $i++) {
-        $otp .= $characters[rand(0, strlen($characters) - 1)];
+        $otp .= $chars[rand(0, strlen($chars) - 1)];
     }
     return $otp;
 }
 
-/**
- * Send Email using PHPMailer with Gmail SMTP
- */
 function sendEmail($to, $subject, $body, $isHTML = true) {
-    // Check if PHPMailer is available
     $autoloadPath = dirname(__FILE__) . '/../vendor/autoload.php';
-    
     if (!file_exists($autoloadPath)) {
-        error_log("PHPMailer autoload not found. Please run 'composer install' in the project root.");
+        error_log("PHPMailer autoload not found.");
         return false;
     }
-    
     require_once $autoloadPath;
-    
     $mail = new PHPMailer\PHPMailer\PHPMailer(true);
-    
     try {
-        // Server settings - Gmail SMTP
         $mail->isSMTP();
-        $mail->Host       = defined('SMTP_HOST') ? SMTP_HOST : 'smtp.gmail.com';
+        $mail->Host       = defined('SMTP_HOST')     ? SMTP_HOST     : 'smtp.gmail.com';
         $mail->SMTPAuth   = true;
-        $mail->Username   = defined('SMTP_USERNAME') ? SMTP_USERNAME : 'canaskentjohn@gmail.com';
-        $mail->Password   = defined('SMTP_PASSWORD') ? SMTP_PASSWORD : 'hckmkroawdryatwt';
+        $mail->Username   = defined('SMTP_USERNAME') ? SMTP_USERNAME : '';
+        $mail->Password   = defined('SMTP_PASSWORD') ? SMTP_PASSWORD : '';
         $mail->SMTPSecure = 'tls';
-        $mail->Port       = defined('SMTP_PORT') ? SMTP_PORT : 587;
-        
-        // Recipients
+        $mail->Port       = defined('SMTP_PORT')     ? SMTP_PORT     : 587;
         $mail->setFrom(
-            defined('SMTP_FROM_EMAIL') ? SMTP_FROM_EMAIL : 'noreply@gmail.com', 
-            defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : 'Cemetery System'
+            defined('SMTP_FROM_EMAIL') ? SMTP_FROM_EMAIL : 'noreply@example.com',
+            defined('SMTP_FROM_NAME')  ? SMTP_FROM_NAME  : 'Cemetery System'
         );
         $mail->addAddress($to);
-        
-        // Content
         $mail->isHTML($isHTML);
         $mail->Subject = $subject;
         $mail->Body    = $body;
-        
         $mail->send();
         return true;
     } catch (Exception $e) {
@@ -105,3156 +187,1753 @@ function sendEmail($to, $subject, $body, $isHTML = true) {
     }
 }
 
-/**
- * Send OTP Email
- */
 function sendOTPEmail($email, $otp, $purpose) {
     $subject = 'Cemetery System - OTP Verification';
-    
-    $message = "
-    <html>
-    <head>
-        <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background-color: #2c3e50; color: white; padding: 20px; text-align: center; }
-            .content { padding: 20px; background-color: #f9f9f9; }
-            .otp-code { font-size: 32px; font-weight: bold; color: #e74c3c; text-align: center; letter-spacing: 5px; }
-            .footer { padding: 10px; text-align: center; font-size: 12px; color: #777; }
-        </style>
-    </head>
-    <body>
-        <div class='container'>
-            <div class='header'>
-                <h2>Cemetery Records Management System</h2>
-            </div>
-            <div class='content'>
-                <h3>One-Time Password (OTP)</h3>
-                <p>Your OTP for $purpose is:</p>
-                <div class='otp-code'>$otp</div>
-                <p><strong>Expires in 5 minutes</strong></p>
-                <p>If you did not request this OTP, please ignore this email.</p>
-            </div>
-            <div class='footer'>
-                <p>&copy; " . date('Y') . " Cemetery Records Management System - LGU</p>
-            </div>
+    $body    = "
+    <html><body style='font-family:Arial,sans-serif;'>
+        <div style='max-width:500px;margin:auto;padding:20px;border:1px solid #eee;border-radius:8px;'>
+            <h2 style='color:#2c3e50;'>Cemetery Records Management System</h2>
+            <p>Your OTP for <strong>$purpose</strong> is:</p>
+            <div style='font-size:2rem;font-weight:bold;color:#e74c3c;letter-spacing:8px;text-align:center;padding:16px;background:#fff5f5;border-radius:8px;'>$otp</div>
+            <p style='margin-top:16px;'><strong>Expires in 10 minutes.</strong></p>
+            <p style='color:#999;font-size:0.8rem;'>If you did not request this OTP, please ignore this email.</p>
         </div>
-    </body>
-    </html>
-    ";
-    
-    return sendEmail($email, $subject, $message);
+    </body></html>";
+    return sendEmail($email, $subject, $body);
 }
 
-/**
- * Store OTP in Database
- */
 function storeOTP($email, $otp, $purpose) {
     global $db;
-    
-    // Delete any existing OTPs for this email and purpose
     $db->query("DELETE FROM otp_verification WHERE email = :email AND purpose = :purpose");
     $db->bind(':email', $email);
     $db->bind(':purpose', $purpose);
     $db->execute();
-    
-    // Insert new OTP
-    $expiresAt = date('Y-m-d H:i:s', strtotime('+5 minutes'));
-    
+
+    $expiresAt = date('Y-m-d H:i:s', strtotime('+10 minutes'));
     $db->query("INSERT INTO otp_verification (email, otp, purpose, expires_at) VALUES (:email, :otp, :purpose, :expires)");
     $db->bind(':email', $email);
     $db->bind(':otp', $otp);
     $db->bind(':purpose', $purpose);
     $db->bind(':expires', $expiresAt);
-    
     return $db->execute();
 }
 
-/**
- * Verify OTP
- */
 function verifyOTP($email, $otp, $purpose) {
     global $db;
-    
     $db->query("SELECT * FROM otp_verification WHERE email = :email AND otp = :otp AND purpose = :purpose AND expires_at > NOW()");
     $db->bind(':email', $email);
     $db->bind(':otp', $otp);
     $db->bind(':purpose', $purpose);
-    
     $result = $db->single();
-    
     if ($result) {
-        // Delete the used OTP
         $db->query("DELETE FROM otp_verification WHERE id = :id");
         $db->bind(':id', $result['id']);
         $db->execute();
-        
         return true;
     }
-    
     return false;
 }
 
-/**
- * Hash Password
- */
-function hashPassword($password) {
-    return password_hash($password, PASSWORD_BCRYPT);
+function isOTPExpired($email, $purpose) {
+    global $db;
+    $db->query("SELECT expires_at FROM otp_verification WHERE email = :email AND purpose = :purpose LIMIT 1");
+    $db->bind(':email', $email);
+    $db->bind(':purpose', $purpose);
+    $result = $db->single();
+    if (!$result) return true;
+    return strtotime($result['expires_at']) <= time();
 }
 
-/**
- * Verify Password
- */
-function verifyPassword($password, $hash) {
-    return password_verify($password, $hash);
-}
+// ============================================
+// RECORD CODE & ID GENERATION
+// ============================================
 
-/**
- * Generate Record Code
- * Fixed: Avoids scientific notation by using different approach
- */
-function generateRecordCode($prefix = 'OTN') {
+function generateRecordCode($prefix = 'CEM') {
     global $db;
     
     $year = date('Y');
-    
-    // Use a more reliable method - extract numeric part after last hyphen
-    // This avoids CAST overflow issues with large numbers
-    $db->query("SELECT record_code FROM cemetery_records 
-                WHERE record_code LIKE :pattern 
-                ORDER BY id DESC LIMIT 1");
+    $db->query("SELECT record_code FROM cemetery_records WHERE record_code LIKE :pattern ORDER BY id DESC LIMIT 1");
     $db->bind(':pattern', $prefix . '-' . $year . '-%');
-    
-    $result = $db->single();
-    
+    $result  = $db->single();
     $nextSeq = 1;
-    if ($result) {
-        // Extract the numeric part after the last '-'
-        $lastCode = $result['record_code'];
-        $parts = explode('-', $lastCode);
-        $lastSeq = end($parts);
-        
-        // Only increment if it's a valid number and for current year
-        if (is_numeric($lastSeq)) {
-            $nextSeq = intval($lastSeq) + 1;
+    if ($result && !empty($result['record_code'])) {
+        $parts       = explode('-', $result['record_code']);
+        $lastSeqStr  = end($parts);
+        if (is_numeric($lastSeqStr)) {
+            $nextSeq = intval($lastSeqStr) + 1;
         }
     }
-    
-    return $prefix . '-' . $year . '-' . str_pad($nextSeq, 4, '0', STR_PAD_LEFT);
+    return strtoupper($prefix) . '-' . $year . '-' . str_pad($nextSeq, 6, '0', STR_PAD_LEFT);
+}
+
+function generateControlNumber() {
+    global $db;
+    $year = date('Y');
+    $db->query("SELECT record_code FROM cemetery_records WHERE record_code LIKE :pattern ORDER BY id DESC LIMIT 1");
+    $db->bind(':pattern', 'CEM-' . $year . '-%');
+    $result  = $db->single();
+    $nextSeq = 1;
+    if ($result && $result['record_code']) {
+        $parts      = explode('-', $result['record_code']);
+        $lastSeq    = end($parts);
+        if (is_numeric($lastSeq)) $nextSeq = intval($lastSeq) + 1;
+    }
+    return 'CEM-' . $year . '-' . str_pad($nextSeq, 6, '0', STR_PAD_LEFT);
+}
+
+// ============================================
+// CEMETERY RECORD FUNCTIONS
+// ============================================
+
+function getRecordById($recordId) {
+    global $db;
+    $db->query("SELECT * FROM cemetery_records WHERE id = :id LIMIT 1");
+    $db->bind(':id', (int)$recordId);
+    return $db->single();
+}
+
+function getRecordByCode($recordCode) {
+    global $db;
+    $db->query("SELECT * FROM cemetery_records WHERE record_code = :code LIMIT 1");
+    $db->bind(':code', sanitize($recordCode));
+    return $db->single();
+}
+
+function checkRecordCodeExists($recordCode) {
+    global $db;
+    $db->query("SELECT id FROM cemetery_records WHERE record_code = :code LIMIT 1");
+    $db->bind(':code', sanitize($recordCode));
+    $result = $db->single();
+    return $result ? $result['id'] : false;
+}
+
+function getAllRecords($page = 1, $limit = 20) {
+    global $db;
+    $offset = ($page - 1) * $limit;
+    $db->query("SELECT * FROM cemetery_records ORDER BY created_at DESC LIMIT :limit OFFSET :offset");
+    $db->bind(':limit', (int)$limit);
+    $db->bind(':offset', (int)$offset);
+    return $db->resultSet();
+}
+
+function countRecords() {
+    global $db;
+    $db->query("SELECT COUNT(*) as count FROM cemetery_records");
+    $result = $db->single();
+    return $result['count'] ?? 0;
+}
+
+function adminExists() {
+    global $db;
+    $db->query("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
+    $db->execute();
+    return $db->rowCount() > 0;
+}
+
+function lockRecord($recordId, $userId, $reason = '') {
+    global $db;
+    $db->query("UPDATE cemetery_records SET is_locked = 1, locked_by = :locked_by, lock_reason = :reason WHERE id = :id");
+    $db->bind(':locked_by', (int)$userId);
+    $db->bind(':reason', sanitize($reason));
+    $db->bind(':id', (int)$recordId);
+    return $db->execute();
+}
+
+function unlockRecord($recordId) {
+    global $db;
+    $db->query("UPDATE cemetery_records SET is_locked = 0, locked_by = NULL, lock_reason = NULL WHERE id = :id");
+    $db->bind(':id', (int)$recordId);
+    return $db->execute();
+}
+
+function isRecordLocked($recordId) {
+    global $db;
+    $db->query("SELECT is_locked FROM cemetery_records WHERE id = :id LIMIT 1");
+    $db->bind(':id', (int)$recordId);
+    $result = $db->single();
+    return $result ? (bool)$result['is_locked'] : false;
+}
+
+
+// ============================================
+// PAYMENT FUNCTIONS
+// ============================================
+
+function getConfirmedPaymentsCount($recordId = null) {
+    global $db;
+    $where  = "p.status IN ('Confirmed','confirmed','paid')";
+    $params = [];
+    if ($recordId) {
+        $where .= " AND p.record_id = :record_id";
+        $params[':record_id'] = $recordId;
+    }
+    $db->query("SELECT COUNT(*) as count FROM payments p WHERE $where");
+    foreach ($params as $key => $value) {
+        $db->bind($key, $value);
+    }
+    $result = $db->single();
+    return $result['count'] ?? 0;
+}
+
+function checkORNumberExists($orNumber, $excludeRecordId = 0) {
+    global $db;
+    $db->query("SELECT record_id FROM payments WHERE or_number = :or_number AND record_id != :exclude_id LIMIT 1");
+    $db->bind(':or_number', sanitize($orNumber));
+    $db->bind(':exclude_id', (int)$excludeRecordId);
+    $result = $db->single();
+    return $result ? $result['record_id'] : false;
+}
+
+function checkORNumberInPayments($orNumber) {
+    global $db;
+    $db->query("SELECT record_id, amount, date_paid FROM payments WHERE or_number = :or_number LIMIT 1");
+    $db->bind(':or_number', sanitize($orNumber));
+    return $db->single();
+}
+
+function getPaymentByORNumber($orNumber) {
+    global $db;
+    $db->query("SELECT * FROM payments WHERE or_number = :or_number LIMIT 1");
+    $db->bind(':or_number', sanitize($orNumber));
+    return $db->single();
+}
+
+function getRecordPayments($recordId) {
+    global $db;
+    $db->query("SELECT * FROM payments WHERE record_id = :record_id ORDER BY date_paid DESC");
+    $db->bind(':record_id', (int)$recordId);
+    return $db->resultSet();
 }
 
 /**
- * Log Audit
+ * Calculate total paid (confirmed/paid/partial)
  */
-function logAudit($userId, $action, $description) {
+function calculateTotalPaid($recordId) {
     global $db;
-    
-    // Validate user_id exists in database before attempting to log
-    if (!$userId) {
-        error_log("logAudit: Invalid user_id (null or empty)");
-        return false;
+    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid FROM payments WHERE record_id = :record_id AND status IN ('paid','partial','confirmed','Confirmed')");
+    $db->bind(':record_id', (int)$recordId);
+    $result = $db->single();
+    return floatval($result['total_paid'] ?? 0);
+}
+
+/**
+ * Recalculate and update record balance
+ * RULE: balance = total_due - total_paid; min 0
+ */
+function recalculateRecordBalance($recordId) {
+    global $db;
+    $db->query("SELECT total_due FROM cemetery_records WHERE id = :id");
+    $db->bind(':id', (int)$recordId);
+    $record = $db->single();
+    if (!$record) return false;
+
+    $totalDue  = floatval($record['total_due'] ?? 0);
+    $totalPaid = calculateTotalPaid($recordId);
+    $balance   = max(0, $totalDue - $totalPaid);
+
+    $db->query("UPDATE cemetery_records SET total_paid = :total_paid, balance = :balance, last_payment_update = NOW() WHERE id = :id");
+    $db->bind(':total_paid', $totalPaid);
+    $db->bind(':balance', $balance);
+    $db->bind(':id', (int)$recordId);
+    return $db->execute();
+}
+
+function calculatePaymentStatus($recordId) {
+    global $db;
+    $db->query("SELECT status FROM payments WHERE record_id = :record_id ORDER BY date_paid DESC, id DESC LIMIT 1");
+    $db->bind(':record_id', (int)$recordId);
+    $latestPayment = $db->single();
+
+    if ($latestPayment) {
+        $s = strtoupper($latestPayment['status']);
+        if (in_array($s, ['PAID','FULLY_PAID','CONFIRMED']))      return 'PAID';
+        if (in_array($s, ['PARTIAL','PARTIALLY_PAID']))            return 'PARTIAL';
+        if (in_array($s, ['PENDING','UNPAID']))                    return 'UNPAID';
     }
-    
-    // Check if user exists
-    $db->query("SELECT id FROM users WHERE id = :id");
-    $db->bind(':id', $userId);
-    $user = $db->single();
-    
-    if (!$user) {
-        error_log("logAudit: User with ID $userId does not exist");
-        return false;
+
+    $totalPaid = calculateTotalPaid($recordId);
+    if ($totalPaid > 0) {
+        $record   = getRecordById($recordId);
+        $totalDue = (float)($record['total_due'] ?? 0);
+        return ($totalPaid >= $totalDue) ? 'PAID' : 'PARTIAL';
     }
-    
-    $ip = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
-    
-    $db->query("INSERT INTO audit_logs (user_id, action, description, ip_address) VALUES (:user_id, :action, :desc, :ip)");
-    $db->bind(':user_id', $userId);
-    $db->bind(':action', $action);
-    $db->bind(':desc', $description);
-    $db->bind(':ip', $ip);
-    
+    return 'UNPAID';
+}
+
+function getFeeByType($feeType) {
+    global $db;
+    $db->query("SELECT amount FROM fee_settings WHERE fee_type = :type LIMIT 1");
+    $db->bind(':type', sanitize($feeType));
+    $result = $db->single();
+    return $result ? (float)$result['amount'] : 0;
+}
+
+function calculateMaintenanceFee($years = 1) {
+    return getFeeByType('maintenance') * $years;
+}
+
+function getAcquisitionFee() {
+    return getFeeByType('acquisition');
+}
+
+function getExhumationFee() {
+    return getFeeByType('exhumation');
+}
+
+function isPaymentOverdue($dueDate) {
+    if (!$dueDate) return false;
+    return strtotime($dueDate) < time();
+}
+
+function calculateDaysOverdue($dueDate) {
+    if (!$dueDate || !isPaymentOverdue($dueDate)) return 0;
+    $now      = new DateTime();
+    $due      = new DateTime($dueDate);
+    $interval = $now->diff($due);
+    return $interval->days;
+}
+
+function calculatePenalty($amount, $daysOverdue, $penaltyRate = 0.01) {
+    return $amount * $penaltyRate * $daysOverdue;
+}
+
+// ============================================
+// LGU PAYMENT RULES
+// ============================================
+
+/**
+ * Validate new burial — must pay minimum 5 years advance.
+ * Returns: ['valid' => bool, 'message' => string, 'required_amount' => float]
+ */
+function validateNewBurialPayment($recordId, $amountBeingPaid) {
+    global $db;
+
+    // Get maintenance fee per year
+    $db->query("SELECT COALESCE(maintenance_fee, 1500) as fee FROM fee_settings LIMIT 1");
+    $feeSetting = $db->single();
+    $annualFee  = floatval($feeSetting['fee'] ?? 1500);
+
+    $minRequired = $annualFee * 5; // 5-year minimum
+
+    // Total already paid
+    $alreadyPaid = calculateTotalPaid($recordId);
+    $totalAfter  = $alreadyPaid + $amountBeingPaid;
+
+    if ($totalAfter < $minRequired) {
+        $remaining = $minRequired - $alreadyPaid;
+        return [
+            'valid'           => false,
+            'message'         => "❌ Minimum 5-year payment required. Need ₱" . number_format($minRequired, 2) . ". Still short by ₱" . number_format($remaining, 2) . ".",
+            'required_amount' => $minRequired,
+            'annual_fee'      => $annualFee,
+        ];
+    }
+
+    return [
+        'valid'           => true,
+        'message'         => '✅ 5-year payment satisfied.',
+        'required_amount' => $minRequired,
+        'annual_fee'      => $annualFee,
+    ];
+}
+
+/**
+ * LGU Enforce — used for form validation before saving
+ */
+function enforceLGURule($isNewBurial, $totalAmount, $maintenanceFee = 1500.00) {
+    if (!$isNewBurial) return true;
+    $required = $maintenanceFee * 5;
+    return $totalAmount >= $required;
+}
+
+/**
+ * Check for duplicate coverage year payment (prevent double-paying same year)
+ */
+function checkDuplicateCoverageYear($recordId, $coverageYear) {
+    global $db;
+    $db->query("SELECT id FROM payments WHERE record_id = :record_id AND coverage_year = :year AND status IN ('confirmed','paid','PAID','partial') LIMIT 1");
+    $db->bind(':record_id', (int)$recordId);
+    $db->bind(':year', (int)$coverageYear);
+    return $db->single() !== false;
+}
+
+/**
+ * Get all coverage years already paid for a record
+ */
+function getRecordYearsPaid($recordId) {
+    global $db;
+    $db->query("SELECT DISTINCT coverage_year FROM payments WHERE record_id = :record_id AND status IN ('Confirmed','confirmed','paid') ORDER BY coverage_year DESC");
+    $db->bind(':record_id', (int)$recordId);
+    $years = $db->resultSet();
+    return array_column($years ?: [], 'coverage_year');
+}
+
+/**
+ * Suggest next unpaid sequential year
+ */
+function getUnpaidYearsSuggestion($recordId) {
+    $yearsPaid   = getRecordYearsPaid($recordId);
+    $currentYear = (int)date('Y');
+    if (empty($yearsPaid)) return $currentYear;
+    return max($yearsPaid) + 1;
+}
+
+/**
+ * Calculate 25% LGU penalty if payment is overdue ≥ 1 year
+ * Returns detailed breakdown array.
+ */
+function calculateAdminPenalty($recordId, $baseAmount) {
+    $yearsPaid   = getRecordYearsPaid($recordId);
+    $currentYear = (int)date('Y');
+    $latestYear  = !empty($yearsPaid) ? max($yearsPaid) : ($currentYear - 5);
+    $yearsOverdue = max(0, $currentYear - $latestYear - 1);
+
+    $penalty = 0;
+    if ($yearsOverdue >= 1) {
+        $penalty = $baseAmount * 0.25;
+    }
+
+    return [
+        'has_penalty'        => $penalty > 0,
+        'years_overdue'      => $yearsOverdue,
+        'penalty_rate'       => $yearsOverdue >= 1 ? 25 : 0,
+        'penalty_amount'     => round($penalty, 2),
+        'original_amount'    => $baseAmount,
+        'total_with_penalty' => round($baseAmount + $penalty, 2),
+    ];
+}
+
+/**
+ * Compute full LGU payment breakdown for a record
+ * Applies 5-year minimum rule for new burials + 25% penalty for overdue
+ */
+function computePayment($record) {
+    $startYear   = isset($record['start_date'])
+        ? (int)date('Y', strtotime($record['start_date']))
+        : (int)date('Y');
+    $yearsPaid   = (int)($record['years_paid'] ?? 0);
+    $annualRate  = (float)($record['annual_rate'] ?? defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 1500.00);
+    $currentYear = (int)date('Y');
+
+    $yearsUsed    = $currentYear - $startYear;
+    $yearsOverdue = max(0, $yearsUsed - $yearsPaid);
+
+    // LGU RULE #1: Minimum 5 years advance for new burials
+    $minYearsRequired = 5;
+    $yearsToPay       = max($yearsOverdue, $minYearsRequired - $yearsPaid);
+    $yearsToPay       = max(0, $yearsToPay);
+
+    $baseAmount = $yearsToPay * $annualRate;
+    $penalty    = ($yearsOverdue > 0) ? $baseAmount * 0.25 : 0;
+    $totalDue   = $baseAmount + $penalty;
+
+    // Status per LGU Ordinance
+    if ($yearsOverdue == 0)      $status = 'ACTIVE';
+    elseif ($yearsOverdue <= 2)  $status = 'DUE';
+    elseif ($yearsOverdue < 5)   $status = 'DELINQUENT';
+    else                          $status = 'FOR_PULLOUT';
+
+    return [
+        'amount'        => round($totalDue, 2),
+        'status'        => $status,
+        'base_amount'   => round($baseAmount, 2),
+        'penalty'       => round($penalty, 2),
+        'years_paid'    => $yearsPaid,
+        'years_to_pay'  => $yearsToPay,
+        'years_overdue' => $yearsOverdue,
+        'annual_rate'   => $annualRate,
+    ];
+}
+
+/**
+ * Compute record operational status based on years unpaid
+ * 🟢 Active → Current / fully paid
+ * 🟡 Due    → 1 year unpaid
+ * 🔴 Delinquent → 2–4 years unpaid
+ * ⚫ For Pull-Out → 5+ years unpaid
+ */
+function computeRecordStatus($recordId) {
+    $record = getRecordById($recordId);
+    if (!$record) return 'Unknown';
+
+    $yearsUnpaid = calculateYearsUnpaid($recordId);
+
+    if ($yearsUnpaid >= 5)      return 'For Pull-Out';
+    elseif ($yearsUnpaid >= 2)  return 'Delinquent';
+    elseif ($yearsUnpaid >= 1)  return 'Due';
+    else                         return 'Active';
+}
+
+/**
+ * Auto-update record status in DB after payment
+ */
+function autoUpdateRecordStatus($recordId) {
+    global $db;
+
+    $status      = computeRecordStatus($recordId);
+    $totalPaid   = calculateTotalPaid($recordId);
+    $record      = getRecordById($recordId);
+    $totalDue    = floatval($record['total_due'] ?? 0);
+    $balance     = max(0, $totalDue - $totalPaid);
+
+    // Map to DB status
+    $dbStatus = match(true) {
+        $balance <= 0        => 'PAID',
+        $status === 'Active' => 'PARTIAL',
+        $status === 'Due'    => 'DUE',
+        $status === 'Delinquent' => 'DELINQUENT',
+        default              => 'FOR_PULLOUT',
+    };
+
+    $db->query("UPDATE cemetery_records SET status = :status, balance = :balance, total_paid = :total_paid, last_payment_update = NOW() WHERE id = :id");
+    $db->bind(':status', $dbStatus);
+    $db->bind(':balance', $balance);
+    $db->bind(':total_paid', $totalPaid);
+    $db->bind(':id', (int)$recordId);
     return $db->execute();
 }
 
 /**
- * Check Login Attempts (Enhanced - 5 attempts OR locked)
+ * Admin direct payment — always confirmed, no pending state
+ * Validates: LGU 5-year rule, duplicate year, applies 25% penalty if overdue
+ * Returns ['success'=>bool, 'or_number'=>string, 'payment_id'=>int, 'error'=>string, 'penalty'=>array]
  */
-function checkLoginAttempts($email) {
+function adminDirectPayment($data) {
     global $db;
-    
-    $db->query("SELECT attempts, locked_until FROM login_attempts WHERE email = :email AND locked_until > NOW()");
-    $db->bind(':email', $email);
-    
-    $result = $db->single();
-    
-    return !$result; // true if NOT locked/blocked
+
+    $recordId     = (int)$data['record_id'];
+    $payerName    = sanitize($data['payer_name']);
+    $amount       = floatval($data['amount']);
+    $orNumber     = sanitize($data['or_number'] ?? '');
+    $datePaid     = sanitize($data['date_paid'] ?? date('Y-m-d'));
+    $coverageYear = (int)($data['coverage_year'] ?? date('Y'));
+    $particulars  = sanitize($data['particulars'] ?? 'Maintenance Fee');
+    $remarks      = sanitize($data['remarks'] ?? '');
+    $isNewBurial  = !empty($data['is_new_burial']);
+
+    // ── VALIDATION ──────────────────────────────────────
+
+    // 1. New burial: enforce 5-year minimum
+    if ($isNewBurial) {
+        $lguCheck = validateNewBurialPayment($recordId, $amount);
+        if (!$lguCheck['valid']) {
+            return ['success' => false, 'error' => $lguCheck['message']];
+        }
+    }
+
+    // 2. Prevent duplicate coverage year
+    if ($coverageYear > 0 && checkDuplicateCoverageYear($recordId, $coverageYear)) {
+        return [
+            'success' => false,
+            'error'   => "❌ Coverage year $coverageYear is already paid for this record.",
+        ];
+    }
+
+    // 3. Calculate penalty breakdown
+    $penaltyInfo = calculateAdminPenalty($recordId, $amount);
+
+    // ── TRANSACTION ─────────────────────────────────────
+    try {
+        $db->beginTransaction();
+
+        // Generate OR if empty
+        if (empty($orNumber)) {
+            $orNumber = 'OR-' . date('Ymd') . '-' . str_pad(mt_rand(1, 9999), 4, '0', STR_PAD_LEFT);
+        }
+
+        $dueDate         = date('Y-m-d', strtotime($datePaid . ' +1 year'));
+        $previousPaid    = calculateTotalPaid($recordId);
+        $record          = getRecordById($recordId);
+        $totalDue        = floatval($record['total_due'] ?? 0);
+        $newTotalPaid    = $previousPaid + $amount;
+        $newBalance      = max(0, $totalDue - $newTotalPaid);
+
+        // Insert payment — ALWAYS status = 'confirmed' for admin
+        $db->query("INSERT INTO payments
+                    (record_id, or_number, payer_name, amount, balance, date_paid,
+                     coverage_year, due_date, status, particulars, remarks,
+                     created_by, updated_at)
+                    VALUES
+                    (:record_id, :or_number, :payer_name, :amount, :balance, :date_paid,
+                     :coverage_year, :due_date, 'confirmed', :particulars, :remarks,
+                     :created_by, NOW())");
+        $db->bind(':record_id',    $recordId);
+        $db->bind(':or_number',    $orNumber);
+        $db->bind(':payer_name',   $payerName);
+        $db->bind(':amount',       $amount);
+        $db->bind(':balance',      $newBalance);
+        $db->bind(':date_paid',    $datePaid);
+        $db->bind(':coverage_year',$coverageYear);
+        $db->bind(':due_date',     $dueDate);
+        $db->bind(':particulars',  $particulars);
+        $db->bind(':remarks',      $remarks);
+        $db->bind(':created_by',   getCurrentUserId());
+
+        if (!$db->execute()) {
+            throw new Exception('Payment insert failed.');
+        }
+        $paymentId = $db->lastInsertId();
+
+        // If penalty applies, insert a separate penalty record
+        if ($penaltyInfo['has_penalty']) {
+            $penaltyAmount = $penaltyInfo['penalty_amount'];
+            $db->query("INSERT INTO payments
+                        (record_id, or_number, payer_name, amount, balance, date_paid,
+                         coverage_year, due_date, status, particulars, remarks,
+                         created_by, updated_at)
+                        VALUES
+                        (:record_id, :or_number, :payer_name, :amount, 0, :date_paid,
+                         :coverage_year, :due_date, 'confirmed',
+                         'Penalty Fee (25%)', :remarks, :created_by, NOW())");
+            $db->bind(':record_id',    $recordId);
+            $db->bind(':or_number',    $orNumber . '-PEN');
+            $db->bind(':payer_name',   $payerName);
+            $db->bind(':amount',       $penaltyAmount);
+            $db->bind(':date_paid',    $datePaid);
+            $db->bind(':coverage_year',$coverageYear);
+            $db->bind(':due_date',     $dueDate);
+            $db->bind(':remarks',      '25% LGU Penalty — ' . $penaltyInfo['years_overdue'] . ' overdue year(s)');
+            $db->bind(':created_by',   getCurrentUserId());
+            $db->execute();
+        }
+
+        // Update record after payment
+        $dbStatus = $newBalance <= 0 ? 'PAID' : computeRecordStatus($recordId);
+        $db->query("UPDATE cemetery_records
+                    SET total_paid        = total_paid + :amount,
+                        balance           = :new_balance,
+                        status            = :status,
+                        last_payment_date = :date_paid,
+                        last_payment_update = NOW()
+                    WHERE id = :record_id");
+        $db->bind(':amount',     $amount);
+        $db->bind(':new_balance',$newBalance);
+        $db->bind(':status',     $dbStatus);
+        $db->bind(':date_paid',  $datePaid);
+        $db->bind(':record_id',  $recordId);
+        $db->execute();
+
+        // Lock if fully paid
+        if ($newBalance <= 0) {
+            lockRecord($recordId, getCurrentUserId(), 'Admin direct payment — fully paid');
+        }
+
+        logAudit(getCurrentUserId(), 'admin_direct_payment',
+            "OR# $orNumber | Record #$recordId | Amount: ₱$amount | Type: $particulars | Year: $coverageYear");
+
+        $db->commit();
+
+        return [
+            'success'    => true,
+            'or_number'  => $orNumber,
+            'payment_id' => $paymentId,
+            'penalty'    => $penaltyInfo,
+            'new_balance'=> $newBalance,
+            'db_status'  => $dbStatus,
+        ];
+
+    } catch (Exception $e) {
+        $db->rollback();
+        error_log('adminDirectPayment error: ' . $e->getMessage());
+        return ['success' => false, 'error' => $e->getMessage()];
+    }
 }
 
-/**
- * Record Login Attempt (Enhanced - Email alert + 1min lock)
- */
-function recordLoginAttempt($email, $failed = true, $userId = null) {
-    global $db;
-    
-    $ip = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
-    
-    $db->query("SELECT * FROM login_attempts WHERE email = :email");
-    $db->bind(':email', $email);
-    $result = $db->single();
-    
-    if ($result) {
-        if ($failed) {
-            $currentAttempts = intval($result['attempts']);
-            if ($currentAttempts >= 5) {
-                // Already maxed - refresh lock time only
-                $db->query("UPDATE login_attempts SET last_attempt = NOW(), locked_until = :locked WHERE id = :id");
-                $db->bind(':locked', date('Y-m-d H:i:s', strtotime('+1 minute')));
-                $db->bind(':id', $result['id']);
-                $db->execute();
-                return;
-            }
-            
-            $newAttempts = $currentAttempts + 1;
-            $sendEmail = ($currentAttempts + 1 == 5); // Email on 5th failure
-            
-            $lockedUntil = ($newAttempts >= 5) ? date('Y-m-d H:i:s', strtotime('+1 minute')) : null;
-            
-$db->query("UPDATE login_attempts SET attempts = :attempts, ip_address = :ip, last_attempt = NOW(), locked_until = :locked WHERE id = :id");
-            $db->bind(':attempts', $newAttempts);
-            $db->bind(':ip', $ip);
-            $db->bind(':locked', $lockedUntil);
-            $db->bind(':id', $result['id']);
-            $db->execute();
+// ============================================
+// YEARS PAID / UNPAID COMPUTATION
+// ============================================
 
-            // Reset attempts after lock expires (cleanup)
-            if ($lockedUntil) {
-                $db->query("UPDATE login_attempts SET attempts = 0 WHERE id = :id AND locked_until <= NOW()");
-                $db->bind(':id', $result['id']);
-                $db->execute();
-            }
-            
-            // Send security email if 5th attempt
-            if ($sendEmail) {
-                sendSecurityAlertEmail($email);
-            }
+function calculateYearsPaidUnpaid($recordId) {
+    global $db;
+    $currentYear = (int)date('Y');
+
+    $db->query("SELECT DISTINCT coverage_year FROM payments p
+                WHERE record_id = :id AND status IN ('Confirmed','confirmed','paid')
+                ORDER BY coverage_year DESC");
+    $db->bind(':id', (int)$recordId);
+    $payments = $db->resultSet() ?: [];
+
+    $yearsPaid = 0;
+    foreach ($payments as $p) {
+        $expected = $currentYear - $yearsPaid;
+        if ((int)$p['coverage_year'] === $expected) {
+            $yearsPaid++;
         } else {
-            // SUCCESS: Reset to 0 attempts
-            $db->query("UPDATE login_attempts SET attempts = 0, locked_until = NULL, last_attempt = NOW() WHERE email = :email");
-            $db->bind(':email', $email);
-            $db->execute();
-        }
-    } else {
-        if ($failed) {
-            // First failure
-            $db->query("INSERT INTO login_attempts (email, ip_address, attempts, last_attempt) VALUES (:email, :ip, 1, NOW())");
-            $db->bind(':email', $email);
-            $db->bind(':ip', $ip);
-            $db->execute();
+            break;
         }
     }
+
+    $latestPaid  = !empty($payments) ? (int)$payments[0]['coverage_year'] : $currentYear;
+    $yearsUnpaid = max(0, $currentYear - $latestPaid - $yearsPaid + 1);
+
+    return ['years_paid' => $yearsPaid, 'years_unpaid' => $yearsUnpaid];
 }
 
+function calculateYearsPaid($recordId) {
+    return calculateYearsPaidUnpaid($recordId)['years_paid'] ?? 0;
+}
+
+function calculateYearsUnpaid($recordId) {
+    return calculateYearsPaidUnpaid($recordId)['years_unpaid'] ?? 0;
+}
+
+// ============================================
+// TYPE-SPECIFIC BALANCE HELPERS
+// ============================================
+
 /**
- * Send Security Alert Email for Failed Login Attempts
+ * Map payment particulars to internal type key
  */
-function sendSecurityAlertEmail($email) {
+function mapParticularsToType($particulars) {
+    $niche       = ['New Niche Acquisition','Lot Purchase Payment','New Niche'];
+    $maintenance = ['Maintenance Fee','Annual Maintenance Payment','Overdue Payment','Penalty Fee (25%)','Delinquent Payment'];
+    $exhume      = ['Exhumation Fee','Exhumation Permit','Exhumation Processing Fee','Exhume'];
+
+    if (in_array($particulars, $niche))       return 'niche';
+    if (in_array($particulars, $maintenance)) return 'maintenance';
+    if (in_array($particulars, $exhume))      return 'exhume';
+    return 'maintenance'; // Safe default
+}
+
+function updateTypeBalance($recordId, $type, $amount) {
     global $db;
-    
-    $user = getUserByEmail($email);
-    if (!$user) return false;
-    
-    $subject = 'Security Alert - Multiple Login Attempts';
-    $message = "
-    <html>
-    <head><style>
-        body { font-family: Arial, sans-serif; line-height: 1.6; max-width: 600px; margin: 0 auto; padding: 20px; }
-        .header { background: #e74c3c; color: white; padding: 20px; text-align: center; }
-        .content { padding: 20px; background: #f9f9f9; }
-        .warning { background: #fff3cd; border: 1px solid #ffeaa7; padding: 15px; border-radius: 5px; margin: 20px 0; }
-    </style></head>
-    <body>
-        <div class='header'>
-            <h2>🚨 Security Alert</h2>
-        </div>
-        <div class='content'>
-            <p>We detected <strong>5 failed login attempts</strong> on your account:</p>
-            <div class='warning'>
-                <strong>Email:</strong> {$user['email']}<br>
-                <strong>IP Address:</strong> " . ($_SERVER['REMOTE_ADDR'] ?? 'Unknown') . "<br>
-                <strong>Time:</strong> " . date('F j, Y g:i A') . "
-            </div>
-            <p>If this wasn\\'t you, please secure your account immediately and contact the administrator.</p>
-            <p>Your account is temporarily locked for 1 minute.</p>
-        </div>
-    </body>
-    </html>
-    ";
-    
-    return sendEmail($user['email'], $subject, $message);
+    $paidField    = $type . '_paid';
+    $balanceField = $type . '_balance';
+    $amountField  = $type . '_amount';
+
+    $db->query("UPDATE cemetery_records SET
+                    $paidField    = COALESCE($paidField, 0) + :amount,
+                    $balanceField = GREATEST(COALESCE($amountField, 0) - (COALESCE($paidField, 0) + :amount2), 0)
+                WHERE id = :id");
+    $db->bind(':amount',  $amount);
+    $db->bind(':amount2', $amount);
+    $db->bind(':id',      (int)$recordId);
+    return $db->execute();
 }
 
-/**
- * Is User Logged In
- */
-function isLoggedIn() {
-    return isset($_SESSION['user_id']) && isset($_SESSION['user_role']);
-}
-
-/**
- * Is Admin
- */
-function isAdmin() {
-    return isset($_SESSION['user_role']) && $_SESSION['user_role'] === 'admin';
-}
-
-/**
- * Is Staff
- */
-function isStaff() {
-    return isset($_SESSION['user_role']) && $_SESSION['user_role'] === 'staff';
-}
-
-/**
- * Require Login
- */
-function requireLogin() {
-    if (!isLoggedIn()) {
-        header('Location: auth/login.php');
-        exit;
-    }
-}
-
-/**
- * Require Admin
- */
-function requireAdmin() {
-    requireLogin();
-    if (!isAdmin()) {
-        header('Location: staff/dashboard.php');
-        exit;
-    }
-}
-
-/**
- * Require Staff
- */
-function requireStaff() {
-    requireLogin();
-    if (!isStaff()) {
-        header('Location: admin/dashboard.php');
-        exit;
-    }
-}
-
-/**
- * Get User by ID
- */
-function getUserById($id) {
+function getTypeBalance($recordId, $type) {
     global $db;
-    
-    $db->query("SELECT * FROM users WHERE id = :id");
-    $db->bind(':id', $id);
-    
+    $balanceField = $type . '_balance';
+    $db->query("SELECT $balanceField FROM cemetery_records WHERE id = :id");
+    $db->bind(':id', (int)$recordId);
+    $result = $db->single();
+    return floatval($result[$balanceField] ?? 0);
+}
+
+/**
+ * Get type balance BEFORE a specific payment (historical snapshot)
+ */
+function getHistoricalTypeBalanceBefore($recordId, $type, $paymentId, $paymentDate) {
+    global $db;
+    $recordId  = (int)$recordId;
+    $paymentId = (int)$paymentId;
+
+    if (empty($paymentDate) || $paymentDate === '0000-00-00') {
+        $paymentDate = date('Y-m-d');
+    }
+
+    $typeMap = [
+        'niche'       => ['New Niche','New Niche Acquisition','Lot Purchase Payment'],
+        'maintenance' => ['Maintenance Fee','Annual Maintenance Payment','Overdue Payment','Penalty Fee (25%)','Delinquent Payment'],
+        'exhume'      => ['Exhume','Exhumation Fee','Exhumation Permit','Exhumation Processing Fee'],
+    ];
+
+    if (!isset($typeMap[$type])) return 0;
+
+    $placeholders = [];
+    foreach ($typeMap[$type] as $i => $v) {
+        $placeholders[] = ":type$i";
+    }
+    $inClause = implode(',', $placeholders);
+
+    $sql = "SELECT COALESCE(SUM(p.amount), 0) as paid_before
+            FROM payments p
+            WHERE p.record_id = :record_id
+              AND p.particulars IN ($inClause)
+              AND (
+                  p.date_paid < :payment_date
+                  OR (p.date_paid = :payment_date AND p.id < :payment_id)
+              )";
+    try {
+        $db->query($sql);
+        $db->bind(':record_id',   $recordId,   PDO::PARAM_INT);
+        $db->bind(':payment_date',$paymentDate,PDO::PARAM_STR);
+        $db->bind(':payment_id',  $paymentId,  PDO::PARAM_INT);
+        foreach ($typeMap[$type] as $i => $v) {
+            $db->bind(":type$i", $v, PDO::PARAM_STR);
+        }
+        $result = $db->single();
+        return floatval($result['paid_before'] ?? 0);
+    } catch (PDOException $e) {
+        error_log("getHistoricalTypeBalanceBefore error: " . $e->getMessage());
+        return 0;
+    }
+}
+
+/**
+ * Compute transaction-level status
+ */
+function computeTransactionStatus($type, $balanceAfter, $recordId) {
+    $balanceAfter = floatval($balanceAfter);
+    if ($balanceAfter <= 0) return 'Paid';
+    if ($type === 'maintenance' && isMaintenanceOverdue3Years($recordId)) {
+        return 'For Exhumation Notice';
+    }
+    return 'Partial';
+}
+
+function isMaintenanceOverdue3Years($recordId) {
+    global $db;
+    $currentYear = (int)date('Y');
+    $db->query("SELECT MAX(coverage_year) as latest_maintenance
+                FROM payments p
+                WHERE p.record_id = :record_id
+                  AND p.particulars IN ('Maintenance Fee','Annual Maintenance Payment')");
+    $db->bind(':record_id', (int)$recordId);
+    $result = $db->single();
+    $latest = (int)($result['latest_maintenance'] ?? 0);
+    return $latest > 0 && ($currentYear - $latest) >= 3;
+}
+
+// ============================================
+// LOCATION & GRAVE TYPE
+// ============================================
+
+function deriveGraveType($record) {
+    $layer = intval($record['layer'] ?? 0);
+    if (!empty($record['niche_number'])) return 'Niche';
+    if ($layer >= 1)                     return 'Layer';
+    return 'Floor';
+}
+
+function validateLocationUnique($block, $lot, $layer, $excludeId = null) {
+    global $db;
+    $query  = "SELECT id FROM cemetery_records WHERE block = :block AND lot = :lot AND layer = :layer";
+    $params = [':block' => $block, ':lot' => $lot, ':layer' => $layer];
+    if ($excludeId) {
+        $query          .= " AND id != :exclude";
+        $params[':exclude'] = $excludeId;
+    }
+    $db->query($query);
+    foreach ($params as $k => $v) {
+        $db->bind($k, $v);
+    }
+    $result = $db->single();
+    return !$result; // true = unique
+}
+
+// ============================================
+// PAYMENT SUMMARY / HISTORY
+// ============================================
+
+function getPaymentSummary($recordId) {
+    global $db;
+    $db->query("SELECT
+                    cr.id,
+                    cr.total_due,
+                    COALESCE(SUM(p.amount), 0)                                    AS total_paid,
+                    (cr.total_due - COALESCE(SUM(p.amount), 0))                   AS balance
+                FROM cemetery_records cr
+                LEFT JOIN payments p ON cr.id = p.record_id AND p.status IN ('confirmed','paid','partial')
+                WHERE cr.id = :id
+                GROUP BY cr.id");
+    $db->bind(':id', (int)$recordId);
     return $db->single();
 }
 
 /**
- * Get User by Email
+ * Get comprehensive record summary with computed fields
  */
-function getUserByEmail($email) {
+function getRecordSummary($recordId) {
     global $db;
-    
-    $db->query("SELECT * FROM users WHERE email = :email");
-    $db->bind(':email', $email);
-    
-    return $db->single();
+    $db->query("SELECT cr.*,
+                    COALESCE(SUM(p.amount), 0) as total_paid_all,
+                    MAX(p.date_paid)            as last_payment_date_all
+                FROM cemetery_records cr
+                LEFT JOIN payments p ON cr.id = p.record_id
+                WHERE cr.id = :id
+                GROUP BY cr.id");
+    $db->bind(':id', (int)$recordId);
+    $record = $db->single();
+
+    if ($record) {
+        $record['status']      = computeRecordStatus($recordId);
+        $record['grave_type']  = deriveGraveType($record);
+        $record['years_paid']  = calculateYearsPaid($recordId);
+        $record['years_unpaid']= calculateYearsUnpaid($recordId);
+    }
+    return $record;
 }
 
 /**
- * Get All Cemetery Records
- * Returns all records without limit
+ * Get records with per-type payment summary (admin payments_history.php)
  */
-function getAllRecords() {
+function getRecordsWithPaymentSummary($filters = []) {
     global $db;
-    
-    $db->query("SELECT * FROM cemetery_records ORDER BY created_at DESC");
-    
-    return $db->resultSet();
+
+    $where  = [];
+    $params = [];
+
+    if (!empty($filters['search'])) {
+        $where[]            = "(cr.record_code LIKE :search OR cr.deceased_name LIKE :search OR cr.payer_name LIKE :search)";
+        $params[':search']  = '%' . $filters['search'] . '%';
+    }
+
+    $whereClause = !empty($where) ? 'WHERE ' . implode(' AND ', $where) : '';
+
+    $query = "SELECT
+                cr.id,
+                cr.record_code,
+                cr.deceased_name,
+                cr.payer_name,
+                CONCAT(COALESCE(cr.block,''), ' ', COALESCE(cr.lot,'')) as location,
+                COALESCE(cr.total_due, 0)       as total_due,
+                COALESCE(pt.total_paid, 0)      as total_paid,
+                GREATEST(COALESCE(cr.total_due, 0) - COALESCE(pt.total_paid, 0), 0) as balance,
+                MAX(p.or_number)                as latest_or,
+                MAX(p.date_paid)                as latest_date,
+                (CASE
+                    WHEN GREATEST(COALESCE(cr.total_due, 0) - COALESCE(pt.total_paid, 0), 0) <= 0
+                         AND COALESCE(pt.total_paid, 0) > 0 THEN 'Paid'
+                    WHEN COALESCE(pt.total_paid, 0) > 0 THEN 'Partial'
+                    ELSE 'Unpaid'
+                END) as display_status
+              FROM cemetery_records cr
+              LEFT JOIN payments p   ON cr.id = p.record_id
+              LEFT JOIN (
+                  SELECT record_id, SUM(amount) as total_paid
+                  FROM payments
+                  WHERE status IN ('confirmed','paid','partial')
+                  GROUP BY record_id
+              ) pt ON cr.id = pt.record_id
+              $whereClause
+              GROUP BY cr.id
+              ORDER BY (balance IS NULL), balance ASC, cr.created_at DESC";
+
+    $db->query($query);
+    foreach ($params as $key => $value) {
+        $db->bind($key, $value);
+    }
+    return $db->resultSet() ?: [];
 }
 
 /**
- * Get Record by ID
+ * Get full payment history transactions
  */
-function getRecordById($id) {
+function getPaymentsHistory($filters = []) {
     global $db;
-    
-    $db->query("SELECT * FROM cemetery_records WHERE id = :id");
-    $db->bind(':id', $id);
-    
-    return $db->single();
+
+    $where  = 'WHERE 1=1';
+    $params = [];
+
+    if (!empty($filters['search'])) {
+        $where .= ' AND (p.or_number LIKE :search OR cr.record_code LIKE :search OR p.payer_name LIKE :search)';
+        $params[':search'] = '%' . $filters['search'] . '%';
+    }
+    if (!empty($filters['status'])) {
+        $where .= ' AND p.status = :status';
+        $params[':status'] = $filters['status'];
+    }
+    if (!empty($filters['type'])) {
+        $where .= ' AND p.particulars = :type';
+        $params[':type'] = $filters['type'];
+    }
+    if (!empty($filters['date_start'])) {
+        $where .= ' AND p.date_paid >= :date_start';
+        $params[':date_start'] = $filters['date_start'];
+    }
+    if (!empty($filters['date_end'])) {
+        $where .= ' AND p.date_paid <= :date_end';
+        $params[':date_end'] = $filters['date_end'];
+    }
+
+    $sql = "SELECT
+                p.id, p.record_id,
+                cr.record_code,
+                p.payer_name,
+                p.or_number,
+                p.particulars  as payment_type,
+                p.amount       as amount_paid,
+                p.date_paid,
+                p.status,
+                p.created_at
+            FROM payments p
+            JOIN cemetery_records cr ON p.record_id = cr.id
+            $where
+            ORDER BY p.date_paid DESC, p.id DESC";
+
+    $db->query($sql);
+    foreach ($params as $key => $value) {
+        $db->bind($key, $value);
+    }
+    $transactions = $db->resultSet() ?: [];
+
+    foreach ($transactions as &$txn) {
+        try {
+            $type         = mapParticularsToType($txn['payment_type']);
+            $paidBefore   = getHistoricalTypeBalanceBefore($txn['record_id'], $type, $txn['id'], $txn['date_paid']);
+            $balanceAfter = max(0, $paidBefore - $txn['amount_paid']);
+
+            $txn['balance_before'] = $paidBefore;
+            $txn['balance_after']  = $balanceAfter;
+            $txn['computed_status']= computeTransactionStatus($type, $balanceAfter, $txn['record_id']);
+        } catch (Exception $e) {
+            error_log("getPaymentsHistory balance error txn#{$txn['id']}: " . $e->getMessage());
+            $txn['balance_before'] = 0;
+            $txn['balance_after']  = 0;
+            $txn['computed_status']= 'Error';
+        }
+    }
+    unset($txn);
+
+    return $transactions;
 }
 
-/**
- * Search Records
- */
-function searchRecords($searchTerm, $field = 'all') {
-    global $db;
-    
-    $conditions = [];
-    
-    if ($field === 'all' || $field === 'deceased_name') {
-        $conditions[] = "deceased_name LIKE :deceased";
-    }
-    if ($field === 'all' || $field === 'lot_number') {
-        $conditions[] = "lot_number LIKE :lot";
-    }
-    if ($field === 'all' || $field === 'record_code') {
-        $conditions[] = "record_code LIKE :code";
-    }
-    
-    $whereClause = implode(' OR ', $conditions);
-    
-    $db->query("SELECT * FROM cemetery_records WHERE $whereClause ORDER BY created_at DESC");
-    
-    $searchPattern = "%$searchTerm%";
-    
-    if ($field === 'all' || $field === 'deceased_name') {
-        $db->bind(':deceased', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'lot_number') {
-        $db->bind(':lot', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'record_code') {
-        $db->bind(':code', $searchPattern);
-    }
-    
-    return $db->resultSet();
+// ============================================
+// EXHUMATION
+// ============================================
+
+function isEligibleForExhumation($recordId) {
+    $record = getRecordById($recordId);
+    if (!$record) return false;
+    if ($record['status'] !== 'PAID') return false;
+    if ($record['is_locked']) return false;
+    return true;
 }
 
-/**
- * Get Payments by Record ID
- */
-function getPaymentsByRecordId($recordId) {
+function createExhumationPermit($recordId, $requestedBy, $reason) {
     global $db;
-    
-    $db->query("SELECT * FROM payments WHERE record_id = :record_id ORDER BY date_paid DESC");
-    $db->bind(':record_id', $recordId);
-    
-    return $db->resultSet();
+    if (!isEligibleForExhumation($recordId)) return false;
+
+    $exhumationFee = getExhumationFee();
+    $db->query("UPDATE cemetery_records SET total_due = total_due + :fee WHERE id = :id");
+    $db->bind(':fee', $exhumationFee);
+    $db->bind(':id', (int)$recordId);
+    $db->execute();
+
+    $db->query("INSERT INTO payments (record_id, payer_name, amount, particulars, status, remarks, created_by)
+               VALUES (:record_id, :payer_name, :amount, 'Exhumation Fee', 'UNPAID', :remarks, :created_by)");
+    $db->bind(':record_id',  (int)$recordId);
+    $db->bind(':payer_name', sanitize($requestedBy));
+    $db->bind(':amount',     $exhumationFee);
+    $db->bind(':remarks',    'Exhumation fee — ' . sanitize($reason));
+    $db->bind(':created_by', getCurrentUserId());
+    return $db->execute();
 }
 
-/**
- * Get Payment by ID
- */
-function getPaymentById($id) {
+// ============================================
+// AUDIT & LOGGING
+// ============================================
+
+function logAudit($user_id, $action, $description = '') {
     global $db;
-    
-    $db->query("SELECT * FROM payments WHERE id = :id");
-    $db->bind(':id', $id);
-    
-    return $db->single();
+    if (!$db) return false;
+
+    $ip = $_SERVER['HTTP_X_FORWARDED_FOR']
+        ?? $_SERVER['HTTP_X_REAL_IP']
+        ?? $_SERVER['REMOTE_ADDR']
+        ?? '0.0.0.0';
+    $ip = trim(explode(',', $ip)[0]);
+    $ip = substr($ip, 0, 45);
+
+    $action      = substr(strip_tags(trim($action)), 0, 100);
+    $description = substr(strip_tags(trim($description)), 0, 1000);
+
+    try {
+        $db->query("INSERT INTO audit_logs (user_id, action, description, ip_address, created_at)
+                    VALUES (:user_id, :action, :description, :ip, NOW())");
+        $db->bind(':user_id',     (int)($user_id ?: 0));
+        $db->bind(':action',      $action);
+        $db->bind(':description', $description);
+        $db->bind(':ip',          $ip);
+        return $db->execute();
+    } catch (Exception $e) {
+        error_log('[logAudit] FAILED: ' . $e->getMessage() .
+                  ' | user_id=' . $user_id . ' action=' . $action);
+        return false;
+    }
 }
 
-/**
- * Get Pending Payments (CLEANED)
- */
-function getPendingPayments() {
+function getAuditLogs($limit = 100) {
     global $db;
-    
-    $db->query("SELECT p.*, cr.deceased_name, cr.lot_number, cr.record_code 
-                FROM payments p 
-                JOIN cemetery_records cr ON p.record_id = cr.id 
-                JOIN users u ON p.created_by = u.id
-                WHERE u.role = 'staff' 
-                AND p.payment_status IN ('unpaid', 'partial', 'paid')
-                ORDER BY p.created_at DESC");
-    
+    $db->query("SELECT al.*, u.name, u.email, u.role
+                FROM audit_logs al
+                LEFT JOIN users u ON al.user_id = u.id
+                ORDER BY al.created_at DESC
+                LIMIT :limit");
+    $db->bind(':limit', (int)$limit);
     return $db->resultSet();
 }
 
 function autoUpdateOverduePayments() {
     global $db;
-
-    // Update payments that passed the due date and are still unpaid
-    $db->query("
-        UPDATE payments 
-        SET status = 'overdue'
-        WHERE status = 'pending'
-        AND due_date < CURDATE()
-    ");
+    if (!$db) return false;
+    $db->query("UPDATE payments SET status = 'overdue' WHERE status = 'pending' AND due_date < NOW()");
+    return $db->execute();
 }
 
+// ============================================
+// DASHBOARD STATISTICS
+// ============================================
 
-/**
- * Calculate payment status based on total paid vs total due
- * Used in payment_history.php for display purposes
- * 
- * @param float $totalPaid Total amount paid
- * @param float $totalDue Total amount due
- * @return string Payment status: 'paid', 'partial', or 'unpaid'
- */
-function calculatePaymentStatusByTotal($totalPaid, $totalDue) {
-    $totalPaid = floatval($totalPaid);
-    $totalDue = floatval($totalDue);
-    
-    if ($totalPaid >= $totalDue) {
-        return 'paid';
-    } elseif ($totalPaid > 0) {
-        return 'partial';
-    } else {
-        return 'unpaid';
-    }
-}
-
-
-
-/**
- * Get Dashboard Stats (Admin)
- */
 function getAdminStats() {
     global $db;
-    
     $stats = [];
-    
-    // Total records
-    $db->query("SELECT COUNT(*) as total FROM cemetery_records");
-    $stats['total_records'] = $db->single()['total'] ?? 0;
-    
-    // Total payments
-    $db->query("SELECT COUNT(*) as total FROM payments");
-    $stats['total_payments'] = $db->single()['total'] ?? 0;
-    
-    // Total payments collected (all confirmed payments)
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE payment_status = 'confirmed'");
-    $stats['total_payments_collected'] = $db->single()['total'] ?? 0;
-    
-    // Payments due this month COUNT
-    $db->query("SELECT COUNT(*) as count FROM payments WHERE payment_status = 'pending' AND MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE())");
-    $stats['due_this_month_count'] = $db->single()['count'] ?? 0;
-    
-    // Payments due this month AMOUNT (NEW)
-    $db->query("SELECT COALESCE(SUM(amount), 0) as amount FROM payments WHERE payment_status = 'pending' AND MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE())");
-    $stats['due_this_month_amount'] = $db->single()['amount'] ?? 0.0;
-    
-    // Pending payments
-    $db->query("SELECT COUNT(*) as total FROM payments WHERE payment_status = 'pending'");
-    $stats['pending_payments'] = $db->single()['total'] ?? 0;
-    
-    // Confirmed payments this month
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE payment_status = 'confirmed' AND MONTH(date_paid) = MONTH(CURDATE()) AND YEAR(date_paid) = YEAR(CURDATE())");
-    $stats['monthly_collection'] = $db->single()['total'] ?? 0;
-    
-    // Removed overdue_payments count
-    
-    // Total staff (active)
-    $db->query("SELECT COUNT(*) as total FROM users WHERE role = 'staff' AND status = 'active'");
-    $stats['total_staff'] = $db->single()['total'] ?? 0;
-    
-    // Total OR Issued (all payment records with OR number)
-    $db->query("SELECT COUNT(*) as total FROM payments WHERE or_number IS NOT NULL AND or_number != ''");
-    $stats['total_or_issued'] = $db->single()['total'] ?? 0;
-    
-    // Pending staff approvals
-    $db->query("SELECT COUNT(*) as total FROM users WHERE role = 'staff' AND status = 'pending'");
-    $stats['pending_staff'] = $db->single()['total'] ?? 0;
-    
-    return $stats;
-}
 
-// ============================================
-// MAINTENANCE FEE CALCULATION FUNCTIONS
-// ============================================
+    $db->query("SELECT COUNT(*) as total_records FROM cemetery_records");
+    $stats['total_records'] = $db->single()['total_records'] ?? 0;
 
-/**
- * Calculate the required maintenance fee amount
- * Based on payment type (annual/monthly)
- */
-function calculateMaintenanceFee($paymentType = 'annual', $year = null, $years = 1) {
-    if ($year === null) {
-        $year = date('Y');
-    }
+    // Maintenance fee
+    $db->query("SELECT COALESCE(maintenance_fee, 1500) as fee FROM fee_settings LIMIT 1");
+    $feeRow       = $db->single();
+    $mainFee      = floatval($feeRow['fee'] ?? 1500);
+    $fiveYearMin  = $mainFee * 5;
 
-    // Base yearly fee
-    $annualFee = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-
-    // Monthly fee (auto compute if not defined)
-    $monthlyFee = defined('MONTHLY_MAINTENANCE_FEE') 
-        ? MONTHLY_MAINTENANCE_FEE 
-        : ($annualFee / 12);
-
-    switch ($paymentType) {
-
-        case 'monthly':
-            return round($monthlyFee, 2);
-
-        case 'one_time':
-            // One-time = multiple years payment
-            return round($annualFee * $years, 2);
-
-        case 'annual':
-        default:
-            return round($annualFee, 2);
-    }
-}
-
-/**
- * Get the default coverage year based on last payment
- */
-function getDefaultCoverageYear($recordId) {
-    global $db;
-    
-    // Get the latest confirmed payment for this record
-    $db->query("SELECT MAX(coverage_year) as latest_year FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed'");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    if ($result && $result['latest_year']) {
-        // Return next year after last payment
-        return $result['latest_year'] + 1;
-    }
-    
-    // If no previous payments, use current year
-    return date('Y');
-}
-
-/**
- * Get next due date for a record
- */
-function getNextDueDate($recordId) {
-    global $db;
-    
-    // Get the latest confirmed payment
-    $db->query("SELECT due_date FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed' 
-                ORDER BY date_paid DESC LIMIT 1");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    if ($result && $result['due_date']) {
-        // Next due date is 1 year from last due date
-        return date('Y-m-d', strtotime($result['due_date'] . ' + 1 year'));
-    }
-    
-    // If no previous payments, due date is 1 year from now
-    return date('Y-m-d', strtotime('+ 1 year'));
-}
-
-
-
-/**
- * Get Dashboard Stats (Staff)
- */
-function getStaffStats() {
-    global $db;
-    $userId = $_SESSION['user_id'];
-    
-    $stats = [];
-    
-    // Records created by this staff
-    $db->query("SELECT COUNT(*) as total FROM cemetery_records WHERE created_by = :user_id");
-    $db->bind(':user_id', $userId);
-    $stats['my_records'] = $db->single()['total'] ?? 0;
-    
-    // Payments encoded by this staff
-    $db->query("SELECT COUNT(*) as total FROM payments WHERE created_by = :user_id");
-    $db->bind(':user_id', $userId);
-    $stats['my_payments'] = $db->single()['total'] ?? 0;
-    
-    // Total records
-    $db->query("SELECT COUNT(*) as total FROM cemetery_records");
-    $stats['total_records'] = $db->single()['total'] ?? 0;
-    
-    // Pending payments
-    $db->query("SELECT COUNT(*) as total FROM payments WHERE payment_status = 'pending'");
-    $stats['pending_payments'] = $db->single()['total'] ?? 0;
-    
-    // Total payments collected (all confirmed payments)
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE payment_status = 'confirmed'");
-    $stats['total_payments_collected'] = $db->single()['total'] ?? 0;
-    
-    // Payments due this month COUNT
-    $db->query("SELECT COUNT(*) as count FROM payments WHERE payment_status = 'pending' AND MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE())");
-    $stats['due_this_month_count'] = $db->single()['count'] ?? 0;
-    
-    // Payments due this month AMOUNT (NEW)
-    $db->query("SELECT COALESCE(SUM(amount), 0) as amount FROM payments WHERE payment_status = 'pending' AND MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE())");
-    $stats['due_this_month_amount'] = $db->single()['amount'] ?? 0.0;
-    
-    // Removed overdue_payments count
-    
-    // Total OR Issued
-    $db->query("SELECT COUNT(*) as total FROM payments WHERE or_number IS NOT NULL AND or_number != ''");
-    $stats['total_or_issued'] = $db->single()['total'] ?? 0;
-    
-    return $stats;
-}
-
-/**
- * Get Audit Logs
- */
-function getAuditLogs($limit = 100) {
-    global $db;
-    
-    $db->query("SELECT al.*, u.email, u.role 
-                FROM audit_logs al 
-                JOIN users u ON al.user_id = u.id 
-                ORDER BY al.created_at DESC 
-                LIMIT :limit");
-    $db->bind(':limit', $limit, PDO::PARAM_INT);
-    
-    return $db->resultSet();
-}
-
-/**
- * Get Staff Pending Approvals
- */
-function getPendingStaffApprovals() {
-    global $db;
-    
-    $db->query("SELECT * FROM users WHERE role = 'staff' AND status = 'pending' ORDER BY created_at DESC");
-    
-    return $db->resultSet();
-}
-
-/**
- * Format Currency
- */
-function formatCurrency($amount) {
-    return '₱' . number_format($amount, 2);
-}
-
-/**
- * Format Date
- */
-function formatDate($date) {
-    return date('F j, Y', strtotime($date));
-}
-
-/**
- * Format DateTime
- */
-function formatDateTime($datetime) {
-    return date('F j, Y g:i A', strtotime($datetime));
-}
-
-/**
- * Redirect
- */
-function redirect($url) {
-    header('Location: ' . $url);
-    exit;
-}
-
-/**
- * Show Message
- */
-function showMessage($message, $type = 'info') {
-    $_SESSION['message'] = $message;
-    $_SESSION['message_type'] = $type;
-}
-
-/**
- * Display Flash Message
- */
-function displayMessage() {
-    if (isset($_SESSION['message'])) {
-        $type = $_SESSION['message_type'] ?? 'info';
-        $message = $_SESSION['message'];
-        
-        echo "<div class='alert alert-$type alert-dismissible fade show' role='alert'>";
-        echo $message;
-        echo "<button type='button' class='btn-close' data-bs-dismiss='alert'></button>";
-        echo "</div>";
-        
-        unset($_SESSION['message'], $_SESSION['message_type']);
-    }
-}
-
-/**
- * Generate OR Number
- * Format: OR-YYYYMM-XXXXX (e.g., OR-202603-00001)
- * Includes retry mechanism to prevent duplicate OR numbers
- */
-function generateORNumber($maxRetries = 5) {
-    global $db;
-    
-    $year = date('Y');
-    $month = date('m');
-    $prefix = "OR-$year$month-";
-    
-    for ($attempt = 0; $attempt < $maxRetries; $attempt++) {
-        // Get the maximum sequence number for the current month
-        // Using SUBSTRING_INDEX to extract the sequence after the last hyphen
-        $db->query("SELECT MAX(CAST(SUBSTRING_INDEX(or_number, '-', -1) AS UNSIGNED)) as max_seq 
-                    FROM payments 
-                    WHERE or_number LIKE :pattern");
-        $db->bind(':pattern', $prefix . "%");
-        
-        $result = $db->single();
-        $nextSeq = ($result['max_seq'] ?? 0) + 1;
-        
-        $orNumber = $prefix . str_pad($nextSeq, 5, '0', STR_PAD_LEFT);
-        
-        // Verify this OR number doesn't already exist (additional safety check)
-        $db->query("SELECT COUNT(*) as count FROM payments WHERE or_number = :or_number");
-        $db->bind(':or_number', $orNumber);
-        $checkResult = $db->single();
-        
-        if ($checkResult['count'] == 0) {
-            // OR number is unique, return it
-            return $orNumber;
-        }
-        
-        // OR number already exists, try next sequence (rare case)
-        error_log("Duplicate OR number detected: $orNumber, attempting next sequence");
-    }
-    
-    // If all retries failed, throw an exception
-    throw new Exception("Failed to generate unique OR number after $maxRetries attempts");
-}
-
-/**
- * Export to CSV
- */
-function exportToCSV($data, $filename) {
-    header('Content-Type: text/csv');
-    header('Content-Disposition: attachment; filename="' . $filename . '"');
-    
-    $output = fopen('php://output', 'w');
-    
-    // Add UTF-8 BOM for Excel
-    fprintf($output, chr(0xEF).chr(0xBB).chr(0xBF));
-    
-    if (!empty($data)) {
-        // Header row
-        fputcsv($output, array_keys($data[0]));
-        
-        // Data rows
-        foreach ($data as $row) {
-            fputcsv($output, $row);
-        }
-    }
-    
-    fclose($output);
-    exit;
-}
-
-/**
- * Backup Database
- */
-function backupDatabase($backupName) {
-    global $db;
-    
-    $tables = [];
-    $result = $db->query("SHOW TABLES");
-    $tables = $db->resultSet();
-    
-    $sql = "-- Cemetery System Database Backup\n";
-    $sql .= "-- Generated: " . date('Y-m-d H:i:s') . "\n\n";
-    
-    foreach ($tables as $table) {
-        $tableName = array_values($table)[0];
-        
-        // Drop table
-        $sql .= "DROP TABLE IF EXISTS `$tableName`;\n";
-        
-        // Create table - use array_values to handle different MySQL key casing
-        $createResult = $db->query("SHOW CREATE TABLE `$tableName`");
-        $createRow = $db->single();
-        $createTableSQL = array_values($createRow)[1] ?? '';
-        $sql .= $createTableSQL . ";\n\n";
-        
-        // Insert data
-        $db->query("SELECT * FROM `$tableName`");
-        $rows = $db->resultSet();
-        
-        if (!empty($rows)) {
-            foreach ($rows as $row) {
-                $values = array_map(function($val) {
-                    return is_null($val) ? 'NULL' : "'" . addslashes($val) . "'";
-                }, array_values($row));
-                
-                $sql .= "INSERT INTO `$tableName` VALUES (" . implode(', ', $values) . ");\n";
-            }
-            $sql .= "\n";
-        }
-    }
-    
-    return $sql;
-}
-
-/**
- * Mock SMS Send (for testing)
- */
-function sendMockSMS($phoneNumber, $message) {
-    // Log the mock SMS
-    error_log("MOCK SMS to $phoneNumber: $message");
-    return true;
-}
-
-/**
- * Sanitize Input
- */
-function sanitize($input) {
-    return htmlspecialchars(strip_tags(trim($input)), ENT_QUOTES, 'UTF-8');
-}
-
-/**
- * Validate Email
- */
-function validateEmail($email) {
-    return filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
-}
-
-/**
- * Check Session Timeout
- */
-function checkSessionTimeout($timeout = 1800) { // 30 minutes default
-    if (isset($_SESSION['last_activity'])) {
-        $elapsed = time() - $_SESSION['last_activity'];
-        if ($elapsed > $timeout) {
-            session_unset();
-            session_destroy();
-            return false;
-        }
-    }
-    $_SESSION['last_activity'] = time();
-    return true;
-}
-
-/**
- * Get All Records Sorted Alphabetically by Name
- * Returns all records without limit
- */
-function getAllRecordsAlphabetical() {
-    global $db;
-    
-    $db->query("SELECT * FROM cemetery_records ORDER BY deceased_name ASC, created_at DESC");
-    
-    return $db->resultSet();
-}
-
-/**
- * Get All Records Sorted Chronologically (Latest First)
- * Returns all records without limit, ordered by newest first
- */
-function getAllRecordsChronological() {
-    global $db;
-    
-    $db->query("SELECT * FROM cemetery_records ORDER BY created_at DESC, id DESC");
-    
-    return $db->resultSet();
-}
-
-/**
- * Search Records by Multiple Fields (Enhanced Search)
- */
-function searchRecordsEnhanced($searchTerm, $field = 'all') {
-    global $db;
-    
-    $conditions = [];
-    
-    if ($field === 'all' || $field === 'deceased_name') {
-        $conditions[] = "deceased_name LIKE :deceased";
-    }
-    if ($field === 'all' || $field === 'lot_number') {
-        $conditions[] = "lot_number LIKE :lot";
-    }
-    if ($field === 'all' || $field === 'record_code') {
-        $conditions[] = "record_code LIKE :code";
-    }
-    if ($field === 'all' || $field === 'payer_contact') {
-        $conditions[] = "payer_contact LIKE :contact";
-    }
-    if ($field === 'all' || $field === 'payer_name') {
-        $conditions[] = "payer_name LIKE :payer";
-    }
-    
-    $whereClause = implode(' OR ', $conditions);
-    
-    $db->query("SELECT * FROM cemetery_records WHERE $whereClause ORDER BY deceased_name ASC");
-    
-    $searchPattern = "%$searchTerm%";
-    
-    if ($field === 'all' || $field === 'deceased_name') {
-        $db->bind(':deceased', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'lot_number') {
-        $db->bind(':lot', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'record_code') {
-        $db->bind(':code', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'payer_contact') {
-        $db->bind(':contact', $searchPattern);
-    }
-    if ($field === 'all' || $field === 'payer_name') {
-        $db->bind(':payer', $searchPattern);
-    }
-    
-    return $db->resultSet();
-}
-
-/**
- * Get Records Sorted by OR Number
- */
-function getRecordsByORNumber($limit = 100) {
-    global $db;
-    
-    $db->query("SELECT cr.*, p.or_number, p.amount as last_payment_amount, p.date_paid as last_payment_date
+    // Payment status breakdown
+    $db->query("SELECT
+                    COUNT(CASE WHEN COALESCE(pt.total_paid, 0) >= :min THEN 1 END)   as paid_count,
+                    COUNT(CASE WHEN COALESCE(pt.total_paid, 0) > 0 AND COALESCE(pt.total_paid, 0) < :min2 THEN 1 END) as partial_count,
+                    COUNT(CASE WHEN COALESCE(pt.total_paid, 0) = 0 THEN 1 END)        as unpaid_count
                 FROM cemetery_records cr
                 LEFT JOIN (
-                    SELECT record_id, or_number, amount, date_paid
-                    FROM payments
-                    WHERE payment_status = 'confirmed'
-                    ORDER BY date_paid DESC
-                ) p ON cr.id = p.record_id
-                ORDER BY p.or_number DESC, cr.deceased_name ASC
-                LIMIT :limit");
-    $db->bind(':limit', $limit, PDO::PARAM_INT);
-    
-    return $db->resultSet();
-}
+                    SELECT record_id, SUM(amount) as total_paid
+                    FROM payments WHERE status IN ('Confirmed','confirmed','paid')
+                    GROUP BY record_id
+                ) pt ON cr.id = pt.record_id");
+    $db->bind(':min',  $fiveYearMin);
+    $db->bind(':min2', $fiveYearMin);
+    $counts = $db->single();
+    $stats['paid_count']    = $counts['paid_count']    ?? 0;
+    $stats['partial_count'] = $counts['partial_count'] ?? 0;
+    $stats['unpaid_count']  = $counts['unpaid_count']  ?? 0;
 
-/**
- * Get Yearly Summary Report Data
- */
-function getYearlySummary($year = null) {
-    global $db;
-    
-    if ($year === null) {
-        $year = date('Y');
-    }
-    
-    $db->query("SELECT 
-                    COUNT(DISTINCT cr.id) as total_records,
-                    COALESCE(SUM(CASE WHEN p.payment_status = 'confirmed' THEN p.amount ELSE 0 END), 0) as total_collections,
-                    COUNT(CASE WHEN p.payment_status = 'confirmed' THEN 1 END) as total_confirmed_transactions,
-                    COUNT(CASE WHEN p.payment_status = 'pending' THEN 1 END) as total_pending,
-                    COUNT(CASE WHEN p.due_date < CURDATE() AND p.payment_status NOT IN ('confirmed', 'cancelled') THEN 1 END) as total_overdue,
-                    COUNT(DISTINCT p.coverage_year) as years_covered
+    // Total confirmed collected
+    $db->query("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE status IN ('confirmed','paid','Confirmed')");
+    $stats['total_payments_collected'] = $db->single()['total'] ?? 0;
+
+    // Staff count
+    $db->query("SELECT COUNT(*) as total_staff FROM users WHERE role = 'staff'");
+    $stats['total_staff'] = $db->single()['total_staff'] ?? 0;
+
+    // OR issued
+    $db->query("SELECT COUNT(DISTINCT or_number) as or_issued FROM payments WHERE or_number IS NOT NULL AND or_number != ''");
+    $stats['or_issued'] = $db->single()['or_issued'] ?? 0;
+
+    // Due this month
+    $db->query("SELECT
+                    COUNT(DISTINCT cr.id)                                                      as due_this_month_count,
+                    COALESCE(SUM(GREATEST(:min3 - COALESCE(pt.total_paid, 0), 0)), 0) as due_this_month_amount
                 FROM cemetery_records cr
-                LEFT JOIN payments p ON cr.id = p.record_id
-                WHERE YEAR(COALESCE(p.date_paid, cr.created_at)) = :year
-                OR YEAR(cr.created_at) = :year");
-    $db->bind(':year', $year);
-    
-    return $db->single();
+                LEFT JOIN (
+                    SELECT record_id, SUM(amount) as total_paid FROM payments GROUP BY record_id
+                ) pt ON cr.id = pt.record_id
+                WHERE MONTH(cr.created_at) = MONTH(CURDATE())
+                  AND YEAR(cr.created_at)  = YEAR(CURDATE())");
+    $db->bind(':min3', $fiveYearMin);
+    $due = $db->single();
+    $stats['due_this_month_count']  = $due['due_this_month_count']  ?? 0;
+    $stats['due_this_month_amount'] = $due['due_this_month_amount'] ?? 0;
+
+    // Overdue count
+    $db->query("SELECT COUNT(*) as overdue_count
+                FROM cemetery_records cr
+                LEFT JOIN (
+                    SELECT record_id, SUM(amount) as total_paid FROM payments GROUP BY record_id
+                ) pt ON cr.id = pt.record_id
+                WHERE COALESCE(pt.total_paid, 0) < :min4");
+    $db->bind(':min4', $fiveYearMin);
+    $stats['overdue_count'] = $db->single()['overdue_count'] ?? 0;
+
+    return $stats;
 }
 
-/**
- * Get Yearly Payment History
- */
-function getYearlyPaymentHistory($recordId, $year = null) {
+function getDashboardAlerts() {
     global $db;
-    
-    if ($year === null) {
-        $year = date('Y');
-    }
-    
-    $db->query("SELECT * FROM payments 
-                WHERE record_id = :record_id 
-                AND coverage_year = :year
-                ORDER BY date_paid DESC");
-    $db->bind(':record_id', $recordId);
-    $db->bind(':year', $year);
-    
-    return $db->resultSet();
-}
+    $alerts = [];
 
-/**
- * Get Next Due Date for Yearly Payment
- */
-function getNextPaymentDueDate($recordId) {
-    global $db;
-    
-    $db->query("SELECT MAX(due_date) as last_due_date FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed'");
-    $db->bind(':record_id', $recordId);
-    
-    $result = $db->single();
-    
-    if ($result && $result['last_due_date']) {
-        return date('Y-m-d', strtotime($result['last_due_date'] . ' + 1 year'));
-    }
-    
-    return null;
-}
+    $db->query("SELECT COUNT(*) as count FROM cemetery_records WHERE status = 'UNPAID'");
+    $alerts['overdue_payments'] = $db->single()['count'] ?? 0;
 
-/**
- * Check and Create Yearly Payment Reminder
- */
-function createYearlyPaymentReminder($recordId, $lastPaymentDate, $amount) {
-    global $db;
-    
-    // Calculate next due date (1 year from last payment)
-    $nextDueDate = date('Y-m-d', strtotime($lastPaymentDate . ' + 1 year'));
-    
-    // Check if reminder already exists for this year
-    $db->query("SELECT id FROM payments 
-                WHERE record_id = :record_id 
-                AND coverage_year = :year 
-                AND payment_status = 'pending'");
-    $db->bind(':record_id', $recordId);
-    $db->bind(':year', date('Y', strtotime($nextDueDate)));
-    
-    $existing = $db->single();
-    
-    if (!$existing) {
-        // Create pending payment for next year
-        $orNumber = generateORNumber();
-        
-                    $db->query("INSERT INTO payments
-                    (record_id, or_number, amount, date_paid, coverage_year, due_date, payment_status, yearly_reminder_enabled, created_by, next_due_date)
-                    VALUES (:record_id, :or_number, :amount, NULL, :coverage_year, :due_date, 'pending', 1, NULL, :next_due_date)");
-        
-        $db->bind(':record_id', $recordId);
-        $db->bind(':or_number', $orNumber);
-        $db->bind(':amount', $amount);
-        $db->bind(':coverage_year', date('Y', strtotime($nextDueDate)));
-        $db->bind(':due_date', $nextDueDate);
-        $db->bind(':next_due_date', $nextDueDate);
-        
-        return $db->execute();
-    }
-    
-    return false;
-}
+    $db->query("SELECT COUNT(*) as count FROM cemetery_records WHERE is_locked = 1");
+    $alerts['locked_records'] = $db->single()['count'] ?? 0;
 
+    $db->query("SELECT COUNT(*) as count FROM cemetery_records WHERE status = 'PARTIAL'");
+    $alerts['partial_payments'] = $db->single()['count'] ?? 0;
 
+    $db->query("SELECT COUNT(*) as count FROM cemetery_records");
+    $alerts['total_records'] = $db->single()['count'] ?? 0;
 
-/**
- * Get Payment Statistics by Year
- */
-function getYearlyPaymentStats($year) {
-    global $db;
-    
-    $db->query("SELECT 
-                    MONTH(date_paid) as month,
-                    COUNT(*) as total_transactions,
-                    SUM(amount) as total_amount,
-                    COUNT(CASE WHEN payment_status = 'confirmed' THEN 1 END) as confirmed_count,
-                    COUNT(CASE WHEN payment_status = 'pending' THEN 1 END) as pending_count,
-                    COUNT(CASE WHEN payment_status = 'overdue' THEN 1 END) as overdue_count
-                FROM payments 
-                WHERE YEAR(date_paid) = :year 
-                AND date_paid IS NOT NULL
-                GROUP BY MONTH(date_paid)
-                ORDER BY month ASC");
-    $db->bind(':year', $year);
-    
-    return $db->resultSet();
-}
-
-/**
- * Send Payment Confirmation Email
- */
-function sendPaymentConfirmationEmail($email, $paymentDetails) {
-    $subject = "Payment Confirmation - OR# {$paymentDetails['or_number']} - Cemetery System";
-    
-    $message = "
-    <html>
-    <head>
-        <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background-color: #2c3e50; color: white; padding: 20px; text-align: center; }
-            .content { padding: 20px; background-color: #f9f9f9; }
-            .details { margin: 20px 0; background: white; padding: 15px; border-radius: 5px; }
-            .detail-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; }
-            .detail-label { font-weight: bold; color: #555; }
-            .status-confirmed { color: #27ae60; font-weight: bold; }
-            .footer { padding: 10px; text-align: center; font-size: 12px; color: #777; }
-        </style>
-    </head>
-    <body>
-        <div class='container'>
-            <div class='header'>
-                <h2>Cemetery Records Management System</h2>
-                <p>Bayan ng Oton, Iloilo</p>
-            </div>
-            <div class='content'>
-                <h3>Payment Confirmation</h3>
-                <p>Dear <strong>{$paymentDetails['payer_name']}</strong>,</p>
-                <p>We have received your payment. Here are the details:</p>
-                <div class='details'>
-                    <div class='detail-row'>
-                        <span class='detail-label'>OR Number:</span>
-                        <span>{$paymentDetails['or_number']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Deceased Name:</span>
-                        <span>{$paymentDetails['deceased_name']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Lot Number:</span>
-                        <span>{$paymentDetails['lot_number']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Amount Paid:</span>
-                        <span>" . formatCurrency($paymentDetails['amount']) . "</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Date Paid:</span>
-                        <span>" . formatDate($paymentDetails['date_paid']) . "</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Coverage Year:</span>
-                        <span>{$paymentDetails['coverage_year']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Next Due Date:</span>
-                        <span>" . formatDate($paymentDetails['due_date']) . "</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Status:</span>
-                        <span class='status-confirmed'>CONFIRMED</span>
-                    </div>
-                </div>
-                <p>Please keep this receipt for your records.</p>
-                <p>Thank you for your payment!</p>
-            </div>
-            <div class='footer'>
-                <p>&copy; " . date('Y') . " Cemetery Records Management System - LGU Oton</p>
-                <p>This is an automated confirmation. Please do not reply to this email.</p>
-            </div>
-        </div>
-    </body>
-    </html>
-    ";
-    
-    return sendEmail($email, $subject, $message);
-}
-
-/**
- * Send Payment Reminder Email with PHPMailer
- */
-function sendPaymentReminderEmail($email, $paymentDetails, $isOverdue = false) {
-    $subject = $isOverdue 
-        ? "OVERDUE Payment Reminder - Cemetery System" 
-        : "Payment Due Soon - Cemetery System";
-    
-    $daysText = $isOverdue 
-        ? abs($paymentDetails['days_overdue']) . ' days overdue' 
-        : $paymentDetails['days_until_due'] . ' days';
-    
-    $statusClass = $isOverdue ? '#e74c3c' : '#f39c12';
-    
-    $message = "
-    <html>
-    <head>
-        <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background-color: #2c3e50; color: white; padding: 20px; text-align: center; }
-            .content { padding: 20px; background-color: #f9f9f9; }
-            .details { margin: 20px 0; background: white; padding: 15px; border-radius: 5px; }
-            .detail-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; }
-            .detail-label { font-weight: bold; color: #555; }
-            .status-overdue { color: #e74c3c; font-weight: bold; }
-            .status-upcoming { color: #f39c12; font-weight: bold; }
-            .footer { padding: 10px; text-align: center; font-size: 12px; color: #777; }
-            .btn { display: inline-block; padding: 10px 20px; background: #3498db; color: white; text-decoration: none; border-radius: 5px; margin-top: 15px; }
-        </style>
-    </head>
-    <body>
-        <div class='container'>
-            <div class='header'>
-                <h2>Cemetery Records Management System</h2>
-            </div>
-            <div class='content'>
-                <h3>" . ($isOverdue ? '⚠️ OVERDUE PAYMENT REMINDER' : '📅 Payment Due Soon') . "</h3>
-                <div class='details'>
-                    <div class='detail-row'>
-                        <span class='detail-label'>OR Number:</span>
-                        <span>{$paymentDetails['or_number']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Deceased Name:</span>
-                        <span>{$paymentDetails['deceased_name']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Lot Number:</span>
-                        <span>{$paymentDetails['lot_number']}</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Amount Due:</span>
-                        <span>" . formatCurrency($paymentDetails['amount']) . "</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Due Date:</span>
-                        <span>" . formatDate($paymentDetails['due_date']) . "</span>
-                    </div>
-                    <div class='detail-row'>
-                        <span class='detail-label'>Status:</span>
-                        <span class='" . ($isOverdue ? 'status-overdue' : 'status-upcoming') . "'>$daysText</span>
-                    </div>
-                </div>
-                <p>Please make your payment as soon as possible to avoid any inconvenience.</p>
-                <p>For questions, please contact the cemetery office.</p>
-            </div>
-            <div class='footer'>
-                <p>&copy; " . date('Y') . " Cemetery Records Management System - LGU</p>
-                <p>This is an automated reminder. Please do not reply to this email.</p>
-            </div>
-        </div>
-    </body>
-    </html>
-    ";
-    
-    return sendEmail($email, $subject, $message);
-}
-
-/**
- * Get Record with Payment History
- */
-function getRecordWithPaymentHistory($recordId) {
-    global $db;
-    
-    // Get record details
-    $db->query("SELECT * FROM cemetery_records WHERE id = :id");
-    $db->bind(':id', $recordId);
-    $record = $db->single();
-    
-    if ($record) {
-        // Get all payments for this record
-        $db->query("SELECT * FROM payments WHERE record_id = :record_id ORDER BY date_paid DESC");
-        $db->bind(':record_id', $recordId);
-        $record['payments'] = $db->resultSet();
-        
-        // Get next due date
-        $record['next_due_date'] = getNextPaymentDueDate($recordId);
-    }
-    
-    return $record;
-}
-
-/**
- * Lock Record with Reason
- */
-function lockRecord($recordId, $userId, $reason = '') {
-    global $db;
-    
-    $db->query("UPDATE cemetery_records 
-                SET is_locked = 1, locked_at = NOW(), locked_by = :locked_by, lock_reason = :reason 
-                WHERE id = :id");
-    $db->bind(':id', $recordId);
-    $db->bind(':locked_by', $userId);
-    $db->bind(':reason', $reason);
-    
-    return $db->execute();
-}
-
-/**
- * Unlock Record
- */
-function unlockRecord($recordId, $userId) {
-    global $db;
-    
-    $db->query("UPDATE cemetery_records 
-                SET is_locked = 0, locked_at = NULL, locked_by = NULL, lock_reason = NULL 
-                WHERE id = :id");
-    $db->bind(':id', $recordId);
-    
-    logAudit($userId, 'unlock_record', "Unlocked record ID: $recordId");
-    
-    return $db->execute();
+    return $alerts;
 }
 
 // ============================================
-// PAYMENT LOCKING FUNCTIONS
+// LOGIN ATTEMPT & SECURITY
 // ============================================
 
-/**
- * Lock a payment record
- */
-function lockPayment($paymentId, $userId, $reason = '') {
+function checkLoginAttempts($email) {
     global $db;
-    
-    $db->query("UPDATE payments 
-                SET is_locked = 1, locked_at = NOW(), locked_by = :locked_by, lock_reason = :reason 
-                WHERE id = :id");
-    $db->bind(':id', $paymentId);
-    $db->bind(':locked_by', $userId);
-    $db->bind(':reason', $reason);
-    
-    logAudit($userId, 'lock_payment', "Locked payment ID: $paymentId. Reason: $reason");
-    
-    return $db->execute();
+    $db->query("SELECT * FROM login_attempts WHERE email = :email AND locked_until > NOW()");
+    $db->bind(':email', $email);
+    return !$db->single(); // true = can try
 }
 
-/**
- * Unlock a payment record
- */
-function unlockPayment($paymentId, $userId) {
+function recordLoginAttempt($email, $failed = false) {
     global $db;
-    
-    $db->query("UPDATE payments 
-                SET is_locked = 0, locked_at = NULL, locked_by = NULL, lock_reason = NULL 
-                WHERE id = :id");
-    $db->bind(':id', $paymentId);
-    
-    logAudit($userId, 'unlock_payment', "Unlocked payment ID: $paymentId");
-    
-    return $db->execute();
-}
-
-/**
- * Check if payment is locked
- */
-function isPaymentLocked($paymentId) {
-    global $db;
-    
-    $db->query("SELECT is_locked FROM payments WHERE id = :id");
-    $db->bind(':id', $paymentId);
+    $db->query("SELECT * FROM login_attempts WHERE email = :email");
+    $db->bind(':email', $email);
     $result = $db->single();
-    
-    return $result && $result['is_locked'] == 1;
-}
 
-/**
- * Auto-lock payment when marked as confirmed (Fully Paid)
- */
-function autoLockPayment($paymentId, $userId, $reason = '') {
-    global $db;
-    
-    // Check if payment is confirmed
-    $db->query("SELECT payment_status FROM payments WHERE id = :id");
-    $db->bind(':id', $paymentId);
-    $payment = $db->single();
-    
-    if ($payment && $payment['payment_status'] === 'confirmed') {
-        // Lock the payment
-        lockPayment($paymentId, $userId, $reason);
-        return true;
-    }
-    
-    return false;
-}
-
-/**
- * Check if OR Number already exists
- */
-function checkORNumberExists($orNumber, $excludePaymentId = null) {
-    global $db;
-    
-    if ($excludePaymentId) {
-        $db->query("SELECT id FROM payments WHERE or_number = :or_number AND id != :exclude_id");
-        $db->bind(':or_number', $orNumber);
-        $db->bind(':exclude_id', $excludePaymentId);
-    } else {
-        $db->query("SELECT id FROM payments WHERE or_number = :or_number");
-        $db->bind(':or_number', $orNumber);
-    }
-    
-    $result = $db->single();
-    return $result ? $result['id'] : false;
-}
-
-/**
- * Check if record_id + coverage_year combination exists
- */
-function checkRecordYearExists($recordId, $coverageYear, $excludePaymentId = null) {
-    global $db;
-    
-    if ($excludePaymentId) {
-        $db->query("SELECT id FROM payments WHERE record_id = :record_id AND coverage_year = :year AND id != :exclude_id");
-        $db->bind(':record_id', $recordId);
-        $db->bind(':year', $coverageYear);
-        $db->bind(':exclude_id', $excludePaymentId);
-    } else {
-        $db->query("SELECT id FROM payments WHERE record_id = :record_id AND coverage_year = :year");
-        $db->bind(':record_id', $recordId);
-        $db->bind(':year', $coverageYear);
-    }
-    
-    $result = $db->single();
-    return $result ? $result['id'] : false;
-}
-
-/**
- * Get latest payment for a record
- */
-function getLatestPaymentByRecordId($recordId) {
-    global $db;
-    
-    $db->query("SELECT * FROM payments WHERE record_id = :record_id ORDER BY date_paid DESC LIMIT 1");
-    $db->bind(':record_id', $recordId);
-    
-    return $db->single();
-}
-
-/**
- * Get all payments for a record with full details
- */
-function getAllPaymentsWithDetails($recordId) {
-    global $db;
-    
-    $db->query("SELECT p.*, cr.deceased_name, cr.lot_number, cr.record_code, cr.payer_name as record_payer_name
-                FROM payments p 
-                JOIN cemetery_records cr ON p.record_id = cr.id 
-                WHERE p.record_id = :record_id 
-                ORDER BY p.date_paid DESC, p.created_at DESC");
-    $db->bind(':record_id', $recordId);
-    
-    return $db->resultSet();
-}
-
-// ============================================
-// RECORD MANAGEMENT FUNCTIONS
-// ============================================
-
-/**
- * Check if record exists by record_code
- */
-function checkRecordCodeExists($recordCode) {
-    global $db;
-    
-    $db->query("SELECT id FROM cemetery_records WHERE record_code = :code");
-    $db->bind(':code', $recordCode);
-    $result = $db->single();
-    
-    return $result ? $result['id'] : false;
-}
-
-/**
- * Check if record has payments with given OR number
- */
-function checkORNumberInPayments($orNumber) {
-    global $db;
-    
-    $db->query("SELECT p.id, p.record_id, cr.record_code, cr.deceased_name 
-                FROM payments p 
-                JOIN cemetery_records cr ON p.record_id = cr.id 
-                WHERE p.or_number = :or_number");
-    $db->bind(':or_number', $orNumber);
-    $result = $db->single();
-    
-    return $result ? $result : false;
-}
-
-/**
- * Find existing record by record_code or OR number
- */
-function findExistingRecord($recordCode, $orNumber = null) {
-    // First check by record_code
-    $recordId = checkRecordCodeExists($recordCode);
-    
-    if ($recordId) {
-        return ['found_by' => 'record_code', 'record_id' => $recordId];
-    }
-    
-    // Then check by OR number in payments
-    if ($orNumber) {
-        $paymentInfo = checkORNumberInPayments($orNumber);
-        if ($paymentInfo) {
-            return ['found_by' => 'or_number', 'record_id' => $paymentInfo['record_id'], 'payment_info' => $paymentInfo];
+    if ($result) {
+        if ($failed) {
+            $newAttempts = $result['attempts'] + 1;
+            $lockedUntil = ($newAttempts >= 5) ? date('Y-m-d H:i:s', strtotime('+15 minutes')) : null;
+            $db->query("UPDATE login_attempts SET attempts = :attempts, last_attempt = NOW(), locked_until = :locked WHERE id = :id");
+            $db->bind(':attempts', $newAttempts);
+            $db->bind(':locked',   $lockedUntil);
+            $db->bind(':id',       $result['id']);
+            $db->execute();
+        } else {
+            $db->query("DELETE FROM login_attempts WHERE email = :email");
+            $db->bind(':email', $email);
+            $db->execute();
         }
-    }
-    
-    return null;
-}
-
-/**
- * Get payment summary for a record
- */
-function getPaymentSummaryForRecord($recordId) {
-    global $db;
-    
-    $db->query("SELECT 
-                    COUNT(*) as total_payments,
-                    SUM(CASE WHEN payment_status = 'confirmed' THEN amount ELSE 0 END) as total_paid,
-                    SUM(CASE WHEN payment_status = 'pending' THEN amount ELSE 0 END) as total_pending,
-                    SUM(CASE WHEN payment_status = 'overdue' THEN amount ELSE 0 END) as total_overdue,
-                    MAX(date_paid) as last_payment_date,
-                    MAX(CASE WHEN payment_status = 'confirmed' THEN coverage_year END) as latest_paid_year,
-                    MAX(or_number) as latest_or_number
-                FROM payments 
-                WHERE record_id = :record_id");
-    $db->bind(':record_id', $recordId);
-    
-    return $db->single();
-}
-
-// ============================================
-// SMS FUNCTIONS
-// ============================================
-
-/**
- * Validate Philippine Phone Number
- * Accepts formats: 09123456789, +639123456789, 639123456789, 123456789
- * Returns normalized number or false if invalid
- */
-function validatePhoneNumber($phone) {
-    // Remove all spaces, dashes, and parentheses
-    $phone = preg_replace('/[\s\-\(\)]/', '', $phone);
-    
-    // Check for valid Philippine phone number patterns
-    // Pattern 1: +63 followed by 10 digits (e.g., +639123456789)
-    if (preg_match('/^\+63[0-9]{10}$/', $phone)) {
-        return $phone;
-    }
-    
-    // Pattern 2: 63 followed by 10 digits (e.g., 639123456789)
-    if (preg_match('/^63[0-9]{10}$/', $phone)) {
-        return $phone;
-    }
-    
-    // Pattern 3: 0 followed by 10 digits (e.g., 09123456789)
-    if (preg_match('/^0[0-9]{10}$/', $phone)) {
-        return '+63' . substr($phone, 1);
-    }
-    
-    // Pattern 4: 10 digits without prefix (e.g., 9123456789)
-    if (preg_match('/^[0-9]{10}$/', $phone)) {
-        return '+63' . $phone;
-    }
-    
-    // Pattern 5: 11 digits starting with 09 (mobile)
-    if (preg_match('/^09[0-9]{9}$/', $phone)) {
-        return '+63' . substr($phone, 1);
-    }
-    
-    return false;
-}
-
-/**
- * Send SMS using configured provider (Twilio or Semaphore)
- */
-function sendSMS($phoneNumber, $message, $clientId = null, $paymentId = null) {
-    global $db;
-    
-    // Validate phone number
-    $normalizedPhone = validatePhoneNumber($phoneNumber);
-    
-    if (!$normalizedPhone) {
-        error_log("Invalid phone number: $phoneNumber");
-        return [
-            'success' => false,
-            'error' => 'Invalid phone number format',
-            'status' => 'failed'
-        ];
-    }
-    
-    // Check if SMS is enabled
-    if (!defined('SMS_ENABLED') || !SMS_ENABLED) {
-        error_log("SMS is disabled in configuration");
-        return [
-            'success' => false,
-            'error' => 'SMS is disabled',
-            'status' => 'disabled'
-        ];
-    }
-    
-    $provider = defined('SMS_PROVIDER') ? SMS_PROVIDER : 'mock';
-    $status = 'failed';
-    $errorMessage = '';
-    $messageId = null;
-    
-    try {
-        switch ($provider) {
-            case 'twilio':
-                $result = sendTwilioSMS($normalizedPhone, $message);
-                $status = $result['success'] ? 'sent' : 'failed';
-                $errorMessage = $result['error'] ?? '';
-                $messageId = $result['message_id'] ?? null;
-                break;
-                
-            case 'semaphore':
-                $result = sendSemaphoreSMS($normalizedPhone, $message);
-                $status = $result['success'] ? 'sent' : 'failed';
-                $errorMessage = $result['error'] ?? '';
-                $messageId = $result['message_id'] ?? null;
-                break;
-                
-            case 'mock':
-            default:
-                // Mock SMS for testing - always succeeds
-                $status = 'sent';
-                $messageId = 'MOCK_' . time();
-                error_log("MOCK SMS to $normalizedPhone: $message");
-                break;
-        }
-    } catch (Exception $e) {
-        $status = 'failed';
-        $errorMessage = $e->getMessage();
-        error_log("SMS Send Error: " . $e->getMessage());
-    }
-    
-    // Log SMS to database
-    if ($clientId && $db) {
-        $db->query("INSERT INTO sms_logs (client_id, payment_id, phone_number, message, status, error_message, date_sent) 
-                    VALUES (:client_id, :payment_id, :phone, :message, :status, :error, NOW())");
-        $db->bind(':client_id', $clientId);
-        $db->bind(':payment_id', $paymentId);
-        $db->bind(':phone', $normalizedPhone);
-        $db->bind(':message', $message);
-        $db->bind(':status', $status);
-        $db->bind(':error', $errorMessage);
+    } elseif ($failed) {
+        $db->query("INSERT INTO login_attempts (email, ip_address, attempts, last_attempt) VALUES (:email, :ip, 1, NOW())");
+        $db->bind(':email', $email);
+        $db->bind(':ip',    $_SERVER['REMOTE_ADDR'] ?? 'Unknown');
         $db->execute();
     }
-    
-    return [
-        'success' => ($status === 'sent'),
-        'status' => $status,
-        'message_id' => $messageId,
-        'error' => $errorMessage
-    ];
 }
 
-/**
- * Send SMS via Twilio
- */
-function sendTwilioSMS($phoneNumber, $message) {
-    // Check if Twilio SDK is available
-    $autoloadPath = dirname(__FILE__) . '/../vendor/autoload.php';
-    
-    if (!file_exists($autoloadPath)) {
-        error_log("Twilio SDK autoload not found. Please run 'composer install'.");
-        return [
-            'success' => false,
-            'error' => 'Twilio SDK not installed. Run composer install.'
-        ];
-    }
-    
-    require_once $autoloadPath;
-    
-    // Get Twilio credentials from constants
-    $accountSid = defined('TWILIO_ACCOUNT_SID') ? TWILIO_ACCOUNT_SID : '';
-    $authToken = defined('TWILIO_AUTH_TOKEN') ? TWILIO_AUTH_TOKEN : '';
-    $twilioPhone = defined('TWILIO_PHONE_NUMBER') ? TWILIO_PHONE_NUMBER : '';
-    
-    // Check if credentials are configured
-    if (empty($accountSid) || empty($authToken) || $accountSid === 'YOUR_TWILIO_ACCOUNT_SID') {
-        error_log("Twilio credentials not configured");
-        return [
-            'success' => false,
-            'error' => 'Twilio credentials not configured'
-        ];
-    }
-    
-    try {
-        $client = new Twilio\Rest\Client($accountSid, $authToken);
-        
-        $twilioMessage = $client->messages->create(
-            $phoneNumber, // To
-            [
-                'from' => $twilioPhone,
-                'body' => $message
-            ]
-        );
-        
-        return [
-            'success' => true,
-            'message_id' => $twilioMessage->sid
-        ];
-    } catch (Exception $e) {
-        error_log("Twilio Error: " . $e->getMessage());
-        return [
-            'success' => false,
-            'error' => $e->getMessage()
-        ];
+// ============================================
+// AUTHENTICATION FUNCTIONS
+// ============================================
+
+function isLoggedIn() {
+    initializeSession();
+    return isset($_SESSION['user_id']) && isset($_SESSION['user_role']);
+}
+
+function isAdmin() {
+    initializeSession();
+    return isset($_SESSION['user_role']) && $_SESSION['user_role'] === 'admin';
+}
+
+function isStaff() {
+    initializeSession();
+    return isset($_SESSION['user_role']) && in_array($_SESSION['user_role'], ['staff','admin']);
+}
+
+function getCurrentUserId() {
+    initializeSession();
+    return (int)(
+        $_SESSION['user_id']
+        ?? $_SESSION['admin_id']
+        ?? $_SESSION['staff_id']
+        ?? $_SESSION['id']
+        ?? 0
+    );
+}
+
+function getCurrentUser() {
+    $userId = getCurrentUserId();
+    return $userId ? getUserById($userId) : null;
+}
+
+function requireLogin() {
+    initializeSession();
+    if (!isLoggedIn()) {
+        header('Location: ' . BASE_URL . '/auth/login.php');
+        exit;
     }
 }
 
-/**
- * Send SMS via Semaphore (Alternative for Philippines)
- * Semaphore is often cheaper than Twilio for Philippine numbers
- */
-function sendSemaphoreSMS($phoneNumber, $message) {
-    $apiKey = defined('SEMAPHORE_API_KEY') ? SEMAPHORE_API_KEY : '';
-    $senderName = defined('SEMAPHORE_SENDER_NAME') ? SEMAPHORE_SENDER_NAME : 'Cemetery';
-    
-    // Check if API key is configured
-    if (empty($apiKey) || $apiKey === 'YOUR_SEMAPHORE_API_KEY') {
-        return [
-            'success' => false,
-            'error' => 'Semaphore API key not configured'
-        ];
-    }
-    
-    // Convert phone number format for Semaphore
-    // Semaphore expects: 639123456789 (without +)
-    // Our validatePhoneNumber returns: +639123456789 (with +)
-    $semaphorePhone = $phoneNumber;
-    if (strpos($phoneNumber, '+63') === 0) {
-        $semaphorePhone = '63' . substr($phoneNumber, 3);
-    } elseif (strpos($phoneNumber, '0') === 0) {
-        $semaphorePhone = '63' . substr($phoneNumber, 1);
-    }
-    
-    // Semaphore API endpoint - try alternative endpoint
-    $url = 'https://api.semaphore.co/api/v4/messages';
-    
-    // Prepare data - Semaphore expects JSON
-    $postData = json_encode([
-        'apikey' => $apiKey,
-        'sendername' => $senderName,
-        'number' => $semaphorePhone,
-        'message' => $message
-    ]);
-    
-    // Initialize cURL
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'Content-Type: application/json',
-        'Accept: application/json'
-    ]);
-    
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    
-    if ($curlError) {
-        error_log("Semaphore cURL Error: " . $curlError);
-        return [
-            'success' => false,
-            'error' => $curlError
-        ];
-    }
-    
-    $responseData = json_decode($response, true);
-    
-    // Check for success
-    if ($httpCode === 200 && isset($responseData[0]['status']) && $responseData[0]['status'] === 'Queued') {
-        return [
-            'success' => true,
-            'message_id' => $responseData[0]['message_id'] ?? null
-        ];
-    } elseif ($httpCode === 200 && isset($responseData['status']) && $responseData['status'] === 'queued') {
-        // Alternative success format
-        return [
-            'success' => true,
-            'message_id' => $responseData['message_id'] ?? null
-        ];
-    } else {
-        $errorMsg = isset($responseData[0]['error']) ? $responseData[0]['error'] : 
-                    (isset($responseData['error']) ? $responseData['error'] : 
-                    "HTTP $httpCode: Unknown error");
-        error_log("Semaphore Error: " . $errorMsg . " | Response: " . $response);
-        return [
-            'success' => false,
-            'error' => $errorMsg
-        ];
+function requireAdmin() {
+    initializeSession();
+    requireLogin();
+    if (!isAdmin()) {
+        header('Location: ' . BASE_URL . '/pages/unauthorized.php');
+        exit;
     }
 }
 
-/**
- * Format SMS reminder message
- */
-function formatReminderMessage($payerName, $dueDate, $amount, $isOverdue = false) {
-    $formattedDate = date('F j, Y', strtotime($dueDate));
-    $formattedAmount = formatCurrency($amount);
-    
-    $statusText = $isOverdue ? 'overdue' : 'due';
-    
-    $message = "Good day {$payerName}, this is a reminder that your cemetery payment due on {$formattedDate} is {$statusText}. Please settle it immediately. Thank you.";
-    
-    // Truncate message if too long (SMS limit is 160 characters for single SMS)
-    // But most providers support up to 160 characters per segment
-    // For long messages, we'll let the provider handle splitting
-    if (strlen($message) > 480) {
-        $message = substr($message, 0, 477) . '...';
+function requireStaff() {
+    initializeSession();
+    requireLogin();
+    if (!isStaff()) {
+        header('Location: ' . BASE_URL . '/pages/unauthorized.php');
+        exit;
     }
-    
-    return $message;
 }
 
-/**
- * Check if reminder should be sent for a payment
- */
-function shouldSendReminder($paymentId) {
+function logout() {
+    initializeSession();
+    $userId = $_SESSION['user_id'] ?? null;
+    if ($userId) {
+        clearRememberToken($userId);
+        logAudit($userId, 'logout', 'User logged out');
+    }
+    $_SESSION = [];
+    session_destroy();
+    if (isset($_COOKIE[session_name()])) {
+        setcookie(session_name(), '', time() - 3600, '/');
+    }
+    header('Location: ' . BASE_URL . '/auth/login.php');
+    exit;
+}
+
+function isFirstRunComplete() {
     global $db;
-    
-    // Check if reminder already sent for this payment today
-    $db->query("SELECT COUNT(*) as count FROM sms_logs 
-                WHERE payment_id = :payment_id 
-                AND DATE(date_sent) = CURDATE() 
-                AND status = 'sent'");
-    $db->bind(':payment_id', $paymentId);
+    $db->query("SELECT COUNT(*) as admin_count FROM users WHERE role = 'admin'");
+    $db->execute();
     $result = $db->single();
-    
-    // Also check the reminder_sent column in payments table
-    $db->query("SELECT reminder_sent, due_date, payment_status FROM payments WHERE id = :id");
-    $db->bind(':id', $paymentId);
-    $payment = $db->single();
-    
-    if (!$payment) {
-        return false;
-    }
-    
-    // If reminder already sent today, don't send again
-    if ($result['count'] > 0) {
-        return false;
-    }
-    
-    // If reminder_sent is 'yes', check if we need to send for different reminder type
-    // We'll send for: 3 days before, on due date, and overdue
-    $dueDate = strtotime($payment['due_date']);
-    $today = strtotime(date('Y-m-d'));
-    $daysDiff = floor(($dueDate - $today) / (60 * 60 * 24));
-    
-    // Check reminder conditions
-    $shouldRemind = false;
-    
-    // 3 days before due date
-    if (defined('SMS_REMINDER_DAYS_BEFORE') && $daysDiff == SMS_REMINDER_DAYS_BEFORE) {
-        $shouldRemind = true;
-    }
-    
-    // On due date
-    if (defined('SMS_SEND_ON_DUE_DATE') && SMS_SEND_ON_DUE_DATE && $daysDiff == 0) {
-        $shouldRemind = true;
-    }
-    
-    // Overdue
-    if (defined('SMS_SEND_OVERDUE') && SMS_SEND_OVERDUE && $daysDiff < 0) {
-        $shouldRemind = true;
-    }
-    
-    return $shouldRemind;
+    return isset($result['admin_count']) && $result['admin_count'] > 0;
 }
 
 // ============================================
-// NOTIFICATION FUNCTIONS
+// USER FUNCTIONS
 // ============================================
+function getCurrentUserName() {
+    if (isset($_SESSION['user_name'])) {
+        return $_SESSION['user_name'];
+    }
 
-/**
- * Create a new notification
- */
-function createNotification($userId, $type, $title, $message, $link = null) {
-    global $db;
-    
-    $db->query("INSERT INTO notifications (user_id, type, title, message, link) VALUES (:user_id, :type, :title, :message, :link)");
-    $db->bind(':user_id', $userId);
-    $db->bind(':type', $type);
-    $db->bind(':title', $title);
-    $db->bind(':message', $message);
-    $db->bind(':link', $link);
-    
-    return $db->execute();
+    if (isset($_SESSION['username'])) {
+        return $_SESSION['username'];
+    }
+
+    return 'Unknown User';
 }
 
-/**
- * Create notification for all admins
- */
-function createAdminNotification($type, $title, $message, $link = null) {
+function getUserById($id) {
     global $db;
-    
-    // Get all admin users
-    $db->query("SELECT id FROM users WHERE role = 'admin' AND status = 'active'");
-    $admins = $db->resultSet();
-    
-    foreach ($admins as $admin) {
-        createNotification($admin['id'], $type, $title, $message, $link);
-    }
-    
-    return count($admins);
+    $db->query("SELECT * FROM users WHERE id = :id");
+    $db->bind(':id', $id);
+    return $db->single();
 }
 
-/**
- * Get notifications for a user
- */
-function getNotifications($userId, $limit = 20, $unreadOnly = false) {
+function getUserByEmail($email) {
     global $db;
-    
-    $sql = "SELECT * FROM notifications WHERE user_id = :user_id";
-    
-    if ($unreadOnly) {
-        $sql .= " AND is_read = 0";
-    }
-    
-    $sql .= " ORDER BY created_at DESC LIMIT :limit";
-    
-    $db->query($sql);
-    $db->bind(':user_id', $userId);
-    $db->bind(':limit', $limit, PDO::PARAM_INT);
-    
+    $db->query("SELECT * FROM users WHERE email = :email");
+    $db->bind(':email', $email);
+    return $db->single();
+}
+
+function getAllUsers($page = 1, $limit = 20) {
+    global $db;
+    $offset = ($page - 1) * $limit;
+    $db->query("SELECT * FROM users ORDER BY created_at DESC LIMIT :limit OFFSET :offset");
+    $db->bind(':limit',  (int)$limit);
+    $db->bind(':offset', (int)$offset);
     return $db->resultSet();
 }
 
-/**
- * Get unread notification count for a user
- */
-function getUnreadNotificationCount($userId) {
+function countUsers() {
     global $db;
-    
-    $db->query("SELECT COUNT(*) as count FROM notifications WHERE user_id = :user_id AND is_read = 0");
-    $db->bind(':user_id', $userId);
-    
+    $db->query("SELECT COUNT(*) as count FROM users");
     $result = $db->single();
     return $result['count'] ?? 0;
 }
 
-/**
- * Mark a notification as read
- */
-function markNotificationAsRead($notificationId, $userId) {
+// ============================================
+// REMEMBER ME
+// ============================================
+
+function setRememberToken($userId) {
     global $db;
-    
-    $db->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE id = :id AND user_id = :user_id");
-    $db->bind(':id', $notificationId);
-    $db->bind(':user_id', $userId);
-    
-    return $db->execute();
+    if (!defined('REMEMBER_ME_EXPIRY'))  define('REMEMBER_ME_EXPIRY', 2592000);
+    if (!defined('REMEMBER_ME_COOKIE'))  define('REMEMBER_ME_COOKIE', 'cemetery_remember_token');
+    $token   = bin2hex(random_bytes(32));
+    $expires = date('Y-m-d H:i:s', time() + REMEMBER_ME_EXPIRY);
+    $db->query("UPDATE users SET remember_token = :token, remember_expires = :expires WHERE id = :id");
+    $db->bind(':token',   hash('sha256', $token));
+    $db->bind(':expires', $expires);
+    $db->bind(':id',      $userId);
+    $db->execute();
+    setcookie(REMEMBER_ME_COOKIE, $token, time() + REMEMBER_ME_EXPIRY, '/', '', true, true);
 }
 
-/**
- * Mark all notifications as read for a user
- */
-function markAllNotificationsAsRead($userId) {
+function clearRememberToken($userId = null) {
     global $db;
-    
-    $db->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE user_id = :user_id AND is_read = 0");
-    $db->bind(':user_id', $userId);
-    
-    return $db->execute();
+    if (!defined('REMEMBER_ME_COOKIE')) define('REMEMBER_ME_COOKIE', 'cemetery_remember_token');
+    if ($userId) {
+        $db->query("UPDATE users SET remember_token = NULL, remember_expires = NULL WHERE id = :id");
+        $db->bind(':id', $userId);
+        $db->execute();
+    }
+    setcookie(REMEMBER_ME_COOKIE, '', time() - 3600, '/', '', true, true);
 }
 
-/**
- * Delete a notification
- */
-function deleteNotification($notificationId, $userId) {
-    global $db;
-    
-    $db->query("DELETE FROM notifications WHERE id = :id AND user_id = :user_id");
-    $db->bind(':id', $notificationId);
-    $db->bind(':user_id', $userId);
-    
-    return $db->execute();
-}
-
-/**
- * Clear all notifications for a user
- */
-function clearAllNotifications($userId) {
-    global $db;
-    
-    $db->query("DELETE FROM notifications WHERE user_id = :user_id");
-    $db->bind(':user_id', $userId);
-    
-    return $db->execute();
-}
-
-/**
- * Generate notifications from system data (call this on dashboard load)
- * Creates notifications for pending staff only (RESTORED - no overdue logic)
- */
-function generateSystemNotifications($adminId) {
-    global $db;
-    
-    $notificationsCreated = 0;
-    
-    // Check for pending staff registrations
-    $db->query("SELECT id, email FROM users WHERE role = 'staff' AND status = 'pending'");
-    $pendingStaff = $db->resultSet();
-    
-    foreach ($pendingStaff as $staff) {
-        // Check if notification already exists
-        $db->query("SELECT id FROM notifications 
-                    WHERE user_id = :user_id 
-                    AND type = 'staff_pending' 
-                    AND message LIKE :pattern
-                    AND created_at > DATE_SUB(NOW(), INTERVAL 1 DAY)");
-        $db->bind(':user_id', $adminId);
-        $db->bind(':pattern', '%' . $staff['email'] . '%');
-        
-        $existing = $db->single();
-        
-        if (!$existing) {
-            $title = 'Pending Staff Approval';
-            $message = "New staff registration pending approval: {$staff['email']}";
-            $link = '../admin/staff_approval.php';
-            
-            createNotification($adminId, 'staff_pending', $title, $message, $link);
-            $notificationsCreated++;
+function checkRememberMeLogin() {
+    if (!defined('REMEMBER_ME_COOKIE')) define('REMEMBER_ME_COOKIE', 'cemetery_remember_token');
+    if (isset($_COOKIE[REMEMBER_ME_COOKIE]) && !isLoggedIn()) {
+        global $db;
+        $tokenHash = hash('sha256', $_COOKIE[REMEMBER_ME_COOKIE]);
+        $db->query("SELECT * FROM users WHERE remember_token = :token AND remember_expires > NOW()");
+        $db->bind(':token', $tokenHash);
+        $user = $db->single();
+        if ($user && $user['status'] === 'active') {
+            $_SESSION['user_id']     = $user['id'];
+            $_SESSION['user_email']  = $user['email'];
+            $_SESSION['user_role']   = $user['role'];
+            $_SESSION['user_status'] = $user['status'];
+            $_SESSION['last_activity'] = time();
+            logAudit($user['id'], 'remember_login', 'Auto-login via remember token');
         }
     }
-    
-    return $notificationsCreated;
-}
-
-/**
- * Get time ago string from datetime
- */
-function timeAgo($datetime) {
-    $timestamp = strtotime($datetime);
-    $diff = time() - $timestamp;
-    
-    if ($diff < 60) {
-        return 'Just now';
-    } elseif ($diff < 3600) {
-        $mins = floor($diff / 60);
-        return $mins . ' minute' . ($mins > 1 ? 's' : '') . ' ago';
-    } elseif ($diff < 86400) {
-        $hours = floor($diff / 3600);
-        return $hours . ' hour' . ($hours > 1 ? 's' : '') . ' ago';
-    } elseif ($diff < 604800) {
-        $days = floor($diff / 86400);
-        return $days . ' day' . ($days > 1 ? 's' : '') . ' ago';
-    } else {
-        return date('M j, Y', $timestamp);
-    }
 }
 
 // ============================================
-// SYSTEM INTEGRATION FUNCTIONS
+// NOTIFICATION SYSTEM
 // ============================================
 
-
-
-
-
-
-
-
-
-
-
-/**
- * Get payment status with automatic calculation
- * Returns the current status considering the due date
- */
-function getPaymentStatus($payment) {
-    // If already confirmed or cancelled, return as-is
-    if ($payment['payment_status'] === 'confirmed' || $payment['payment_status'] === 'cancelled') {
-        return $payment['payment_status'];
-    }
-    
-    // Check if overdue based on due date
-    $dueDate = strtotime($payment['due_date']);
-    $now = time();
-    
-    if ($dueDate < $now) {
-        return 'overdue';
-    }
-    
-    // Check if due soon (within 7 days)
-    $daysUntilDue = floor(($dueDate - $now) / (60 * 60 * 24));
-    if ($daysUntilDue <= 7) {
-        return 'due_soon';
-    }
-    
-    return $payment['payment_status'];
-}
-
-/** REMOVED: getCategorizedPayments (overdue categorization) */
-
-/**
- * Create notification for payment events
- * Called when payments are added, updated, or verified
- */
-function createPaymentNotification($paymentId, $eventType) {
+function getUnreadNotificationCount($userId = null) {
     global $db;
-    
-    // Get payment details with record info
-    $db->query("SELECT p.*, cr.deceased_name, cr.lot_number, cr.record_code, cr.payer_name
-                FROM payments p 
-                JOIN cemetery_records cr ON p.record_id = cr.id
-                WHERE p.id = :id");
-    $db->bind(':id', $paymentId);
-    $payment = $db->single();
-    
-    if (!$payment) {
+    if (!$userId) $userId = getCurrentUserId();
+    if (!$userId) return 0;
+    try {
+        $db->query("SELECT COUNT(*) as count FROM notifications WHERE user_id = :user_id AND is_read = 0");
+        $db->bind(':user_id', $userId);
+        $result = $db->single();
+        return $result['count'] ?? 0;
+    } catch (Exception $e) {
+        error_log("Notification count error: " . $e->getMessage());
+        return 0;
+    }
+}
+
+function getUnreadNotifications($userId = null, $limit = 5) {
+    global $db;
+    if (!$userId) $userId = getCurrentUserId();
+    if (!$userId) return [];
+    try {
+        $db->query("SELECT * FROM notifications WHERE user_id = :user_id AND is_read = 0 ORDER BY created_at DESC LIMIT :limit");
+        $db->bind(':user_id', $userId);
+        $db->bind(':limit',   (int)$limit);
+        return $db->resultSet();
+    } catch (Exception $e) {
+        error_log("Get notifications error: " . $e->getMessage());
+        return [];
+    }
+}
+
+function markNotificationAsRead($notificationId) {
+    global $db;
+    try {
+        $db->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE id = :id");
+        $db->bind(':id', (int)$notificationId);
+        return $db->execute();
+    } catch (Exception $e) {
+        error_log("Mark notification error: " . $e->getMessage());
         return false;
     }
-    
-    $title = '';
-    $message = '';
-    $type = '';
-    $link = '../admin/payment_history.php';
-    
-    switch ($eventType) {
-        case 'added':
-            $type = 'payment_added';
-            $title = 'New Payment Added';
-            $message = "New payment of " . formatCurrency($payment['amount']) . " for {$payment['deceased_name']} (Lot: {$payment['lot_number']}) - Status: {$payment['payment_status']}";
-            break;
-            
-        case 'verified':
-            $type = 'payment_verified';
-            $title = 'Payment Verified';
-            $message = "Payment of " . formatCurrency($payment['amount']) . " for {$payment['deceased_name']} has been verified and confirmed.";
-            $link = '../admin/verify_payments.php';
-            break;
-            
-        case 'overdue':
-            $type = 'payment_overdue';
-            $daysOverdue = floor((time() - strtotime($payment['due_date'])) / (60 * 60 * 24));
-            $title = 'Payment Overdue';
-            $message = "Payment for {$payment['deceased_name']} (Lot: {$payment['lot_number']}) is {$daysOverdue} days overdue. Amount: " . formatCurrency($payment['amount']);
-            $link = '../admin/reminders.php?filter=overdue';
-            break;
-            
-        case 'due_soon':
-            $type = 'payment_due_soon';
-            $daysUntil = floor((strtotime($payment['due_date']) - time()) / (60 * 60 * 24));
-            $title = 'Payment Due Soon';
-            $message = "Payment for {$payment['deceased_name']} (Lot: {$payment['lot_number']}) is due in {$daysUntil} days. Amount: " . formatCurrency($payment['amount']);
-            $link = '../admin/reminders.php?filter=upcoming';
-            break;
-            
-        default:
-            return false;
-    }
-    
-    // Create notification for all admins
-    return createAdminNotification($type, $title, $message, $link);
 }
 
+function createNotification($userId, $title, $message, $type = 'info', $relatedId = null) {
+    global $db;
+    try {
+        $db->query("INSERT INTO notifications (user_id, title, message, type, related_id, created_at) VALUES (:user_id, :title, :message, :type, :related_id, NOW())");
+        $db->bind(':user_id',    (int)$userId);
+        $db->bind(':title',      sanitize($title));
+        $db->bind(':message',    sanitize($message));
+        $db->bind(':type',       sanitize($type));
+        $db->bind(':related_id', $relatedId ? (int)$relatedId : null);
+        return $db->execute();
+    } catch (Exception $e) {
+        error_log("Create notification error: " . $e->getMessage());
+        return false;
+    }
+}
 
+function clearAllNotifications($userId = null) {
+    global $db;
+    if (!$userId) $userId = getCurrentUserId();
+    if (!$userId) return false;
+    try {
+        $db->query("DELETE FROM notifications WHERE user_id = :user_id");
+        $db->bind(':user_id', $userId);
+        return $db->execute();
+    } catch (Exception $e) {
+        return false;
+    }
+}
+
+function getAllNotifications($userId = null, $page = 1, $limit = 20) {
+    global $db;
+    if (!$userId) $userId = getCurrentUserId();
+    if (!$userId) return [];
+    $offset = ($page - 1) * $limit;
+    try {
+        $db->query("SELECT * FROM notifications WHERE user_id = :user_id ORDER BY created_at DESC LIMIT :limit OFFSET :offset");
+        $db->bind(':user_id', $userId);
+        $db->bind(':limit',   (int)$limit);
+        $db->bind(':offset',  (int)$offset);
+        return $db->resultSet();
+    } catch (Exception $e) {
+        return [];
+    }
+}
+
+function countTotalNotifications($userId = null) {
+    global $db;
+    if (!$userId) $userId = getCurrentUserId();
+    if (!$userId) return 0;
+    try {
+        $db->query("SELECT COUNT(*) as count FROM notifications WHERE user_id = :user_id");
+        $db->bind(':user_id', $userId);
+        $result = $db->single();
+        return $result['count'] ?? 0;
+    } catch (Exception $e) {
+        return 0;
+    }
+}
 
 // ============================================
-// CLIENT PAYMENT TRACKING FUNCTIONS
+// SEARCH HELPERS
 // ============================================
 
-/**
- * Calculate total paid amount for a client (record)
- * Includes confirmed, paid, and partial payment statuses
- */
-function getTotalPaidForClient($recordId) {
+function searchRecordsByCode($term) {
     global $db;
-    
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid 
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status IN ('confirmed', 'paid', 'partial')");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    return $result['total_paid'] ?? 0;
+    $db->query("SELECT id, record_code, deceased_name, payer_name
+                FROM cemetery_records
+                WHERE record_code LIKE :term OR deceased_name LIKE :term OR payer_name LIKE :term
+                ORDER BY record_code DESC
+                LIMIT 20");
+    $db->bind(':term', '%' . sanitize($term) . '%');
+    return $db->resultSet();
 }
 
-/**
- * Calculate outstanding balance for a client (record)
- * Outstanding = Pending + Overdue payments
- */
-function getOutstandingBalanceForClient($recordId) {
+function getLastPayer($recordId) {
     global $db;
-    
-    $db->query("SELECT COALESCE(SUM(amount), 0) as outstanding 
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status IN ('pending', 'overdue')");
-    $db->bind(':record_id', $recordId);
+    $db->query("SELECT payer_name FROM payments WHERE record_id = :id AND status IN ('paid','confirmed','PAID') ORDER BY created_at DESC LIMIT 1");
+    $db->bind(':id', $recordId);
     $result = $db->single();
-    
-    return $result['outstanding'] ?? 0;
+    return $result ? $result['payer_name'] : 'N/A';
 }
-
 /**
- * Get next due date for a client (record)
- * Calculates from the latest confirmed payment's coverage year
+ * SHARED: Compute monitoring status for a record
+ * Returns array with status, notification, penalty info
  */
-function getNextDueDateForClient($recordId) {
+function computeMonitoringStatus(array $record): array {
     global $db;
-    
-    // Get the latest confirmed payment's coverage year
-    $db->query("SELECT MAX(coverage_year) as latest_year, MAX(due_date) as latest_due_date
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed'");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    if ($result && $result['latest_year']) {
-        // Next due year is coverage year + 1
-        $nextYear = $result['latest_year'] + 1;
-        // Due date is January 1st of the next year
-        return date('Y-m-d', strtotime($nextYear . '-01-01'));
+
+    $today       = date('Y-m-d');
+    $burialDate  = $record['burial_date'] ?? null;
+    $lastPayDate = $record['last_payment_date'] ?? $record['latest_date'] ?? null;
+
+    $maintBal    = floatval($record['maintenance_balance'] ?? 0);
+    $totalBal    = floatval($record['total_bal_all'] ?? (
+        floatval($record['niche_balance'] ?? 0) +
+        floatval($record['maintenance_balance'] ?? 0) +
+        floatval($record['exhume_balance'] ?? 0)
+    ));
+
+    $result = [
+        'monitoring_status'     => 'active',
+        'penalty_amount'        => 0,
+        'penalty_applicable'    => false,
+        'days_overdue'          => 0,
+        'days_until_due'        => null,
+        'monitoring_due_date'   => null,
+        'monitoring_notify_msg' => '',
+        'row_monitor_badge'     => 'active',
+        'row_monitor_label'     => '🟢 ACTIVE',
+        'row_monitor_sublabel'  => 'Up to date',
+    ];
+
+    // STEP 1: PULL-OUT (5+ years no payment)
+    $refDate    = $lastPayDate ?: $burialDate;
+    $yearsUnpaid = 0;
+    if ($refDate) {
+        $yearsUnpaid = (int)(new DateTime())->diff(new DateTime($refDate))->y;
     }
-    
-    // If no confirmed payments, return null
+
+    if ($yearsUnpaid >= 5 && $totalBal > 0) {
+        $result['monitoring_status']     = 'pullout';
+        $result['row_monitor_badge']     = 'pullout';
+        $result['row_monitor_label']     = '⚫ PULL-OUT';
+        $result['row_monitor_sublabel']  = 'No payment 5+ yrs';
+        $result['monitoring_notify_msg'] = "⚫ Critical Alert: Record for {$record['deceased_name']} has been unpaid for over {$yearsUnpaid} years. Status set to PULL-OUT. Immediate action required.";
+        return $result;
+    }
+
+    // STEP 2: OVERDUE + PENALTY
+    if ($maintBal > 0 && $burialDate) {
+        $dueDate    = date('Y-m-d', strtotime($burialDate . ' +1 year'));
+        $result['monitoring_due_date'] = $dueDate;
+
+        if ($today > $dueDate) {
+            $daysOverdue = (int)(new DateTime())->diff(new DateTime($dueDate))->days;
+            $penalty     = round($maintBal * 0.25, 2);
+            $total       = $maintBal + $penalty;
+
+            $result['monitoring_status']     = 'overdue';
+            $result['penalty_amount']        = $penalty;
+            $result['penalty_applicable']    = true;
+            $result['days_overdue']          = $daysOverdue;
+            $result['row_monitor_badge']     = 'overdue';
+            $result['row_monitor_label']     = '🔴 OVERDUE';
+            $result['row_monitor_sublabel']  = '+₱' . number_format($penalty, 2) . ' penalty';
+            $result['monitoring_notify_msg'] = "❌ Overdue Notice: Payment for {$record['deceased_name']} is overdue since " . date('M j, Y', strtotime($dueDate)) . ". 💰 Original Amount: ₱" . number_format($maintBal, 2) . " ⚠️ Penalty (25%): ₱" . number_format($penalty, 2) . " 💵 Total Payable: ₱" . number_format($total, 2);
+        } else {
+            $daysUntil = (int)(new DateTime())->diff(new DateTime($dueDate))->days;
+            if ($daysUntil <= 7) {
+                $result['monitoring_status']     = 'due_soon';
+                $result['days_until_due']        = $daysUntil;
+                $result['row_monitor_badge']     = 'due_soon';
+                $result['row_monitor_label']     = '🟡 DUE SOON';
+                $result['row_monitor_sublabel']  = 'In ' . $daysUntil . ' day(s)';
+                $result['monitoring_notify_msg'] = "⚠️ Reminder: Payment for {$record['deceased_name']} is due on " . date('M j, Y', strtotime($dueDate)) . ". Please settle before the deadline to avoid penalties. Amount: ₱" . number_format($maintBal, 2);
+            }
+        }
+    }
+
+    return $result;
+}
+
+/**
+ * SHARED: Get dashboard stats for live charts
+ */
+function getDashboardStats(): array {
+    global $db;
+
+    // Monthly collections (last 12 months)
+    $db->query("
+        SELECT DATE_FORMAT(date_paid,'%Y-%m') AS ym,
+               DATE_FORMAT(date_paid,'%b %Y') AS label,
+               SUM(amount) AS total
+        FROM payments
+        WHERE status='confirmed'
+          AND date_paid >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
+        GROUP BY ym, label ORDER BY ym
+    ");
+    $monthly = $db->resultSet() ?: [];
+
+    // By type
+    $db->query("
+        SELECT particulars, SUM(amount) AS total
+        FROM payments WHERE status='confirmed'
+        GROUP BY particulars ORDER BY total DESC LIMIT 6
+    ");
+    $byType = $db->resultSet() ?: [];
+
+    // Status counts
+    $db->query("
+        SELECT status, COUNT(*) AS cnt
+        FROM cemetery_records GROUP BY status
+    ");
+    $statuses = $db->resultSet() ?: [];
+
+    // Alert counts
+    $db->query("SELECT COUNT(*) AS cnt FROM cemetery_records WHERE status='FOR_PULLOUT'");
+    $pullout = (int)($db->single()['cnt'] ?? 0);
+
+    $db->query("
+        SELECT COUNT(*) AS cnt FROM cemetery_records cr
+        WHERE cr.burial_date IS NOT NULL
+          AND DATE_ADD(cr.burial_date, INTERVAL 1 YEAR) < CURDATE()
+          AND (SELECT COALESCE(SUM(p.amount),0) FROM payments p
+               WHERE p.record_id=cr.id AND p.particulars='Maintenance Fee'
+               AND p.status='confirmed') < COALESCE(cr.maintenance_due,0)
+    ");
+    $overdue = (int)($db->single()['cnt'] ?? 0);
+
+    return compact('monthly', 'byType', 'statuses', 'pullout', 'overdue');
+}
+function backupDatabase($filename = null)
+{
+    $host = 'localhost';
+    $user = 'root';
+    $pass = '';
+    $dbname = 'cemetery_db';
+    $backup_path = '../backups';
+
+    if (!$filename) {
+        $filename = $dbname . '_' . date("Y-m-d_H-i-s") . '.sql';
+    }
+
+    $filepath = $backup_path . '/' . $filename;
+
+    $command = "mysqldump --user=$user --password=$pass --host=$host $dbname > $filepath";
+
+    system($command);
+
+    return $filename;
+}
+
+// ============================================
+// FORMATTING & UTILITIES
+// ============================================
+
+function formatCurrency($amount) {
+    return '₱' . number_format(floatval($amount), 2);
+}
+
+function formatDate($dateString, $format = 'M j, Y') {
+    if (empty($dateString) || $dateString === '0000-00-00') return 'N/A';
+    return date($format, strtotime($dateString));
+}
+
+function formatDateTime($datetime) {
+    if (!$datetime) return '';
+    return date("M d, Y h:i A", strtotime($datetime));
+}
+
+function getTimeAgo($datetime) {
+    $now      = new DateTime();
+    $past     = new DateTime($datetime);
+    $interval = $now->diff($past);
+
+    if ($interval->y > 0) return $interval->y . ' year'  . ($interval->y > 1 ? 's' : '') . ' ago';
+    if ($interval->m > 0) return $interval->m . ' month' . ($interval->m > 1 ? 's' : '') . ' ago';
+    if ($interval->d > 0) return $interval->d . ' day'   . ($interval->d > 1 ? 's' : '') . ' ago';
+    if ($interval->h > 0) return $interval->h . ' hour'  . ($interval->h > 1 ? 's' : '') . ' ago';
+    return 'Just now';
+}
+
+function redirect($url, $statusCode = 303) {
+    if (!headers_sent()) {
+        header('Location: ' . $url, true, $statusCode);
+    } else {
+        echo '<script>window.location.href="' . htmlspecialchars($url) . '";</script>';
+    }
+    exit();
+}
+
+function getFlashMessage() {
+    initializeSession();
+    if (isset($_SESSION['flash_message'])) {
+        $message = [
+            'type'    => $_SESSION['flash_type']    ?? 'info',
+            'message' => $_SESSION['flash_message'],
+        ];
+        unset($_SESSION['flash_type'], $_SESSION['flash_message']);
+        return $message;
+    }
     return null;
 }
 
-/**
- * Get complete payment tracking info for a client
- * Returns: last_payment_date, next_due_date, total_paid, outstanding_balance
- */
-function getClientPaymentTracking($recordId) {
-    global $db;
-    
-    $tracking = [
-        'last_payment_date' => null,
-        'last_payment_update' => null,
-        'next_due_date' => null,
-        'total_paid' => 0,
-        'outstanding_balance' => 0,
-        'latest_or_number' => null,
-        'latest_coverage_year' => null,
-        'payment_count' => 0
-    ];
-    
-    // Get record info from cemetery_records
-    $db->query("SELECT last_payment_date, last_payment_update, next_due_date, outstanding_balance 
-                FROM cemetery_records WHERE id = :id");
-    $db->bind(':id', $recordId);
-    $record = $db->single();
-    
-    if ($record) {
-        $tracking['last_payment_date'] = $record['last_payment_date'];
-        $tracking['last_payment_update'] = $record['last_payment_update'];
-        $tracking['next_due_date'] = $record['next_due_date'];
-        $tracking['outstanding_balance'] = $record['outstanding_balance'] ?? 0;
-    }
-    
-    // Get payment stats
-    $db->query("SELECT 
-                    COALESCE(SUM(CASE WHEN payment_status = 'confirmed' THEN amount ELSE 0 END), 0) as total_paid,
-                    COUNT(*) as payment_count,
-                    MAX(or_number) as latest_or_number,
-                    MAX(CASE WHEN payment_status = 'confirmed' THEN coverage_year END) as latest_coverage_year
-                FROM payments 
-                WHERE record_id = :record_id");
-    $db->bind(':record_id', $recordId);
-    $paymentStats = $db->single();
-    
-    if ($paymentStats) {
-        $tracking['total_paid'] = $paymentStats['total_paid'] ?? 0;
-        $tracking['payment_count'] = $paymentStats['payment_count'] ?? 0;
-        $tracking['latest_or_number'] = $paymentStats['latest_or_number'];
-        $tracking['latest_coverage_year'] = $paymentStats['latest_coverage_year'];
-        
-        // Recalculate outstanding if not set in record
-        if ($tracking['outstanding_balance'] == 0) {
-            $tracking['outstanding_balance'] = getOutstandingBalanceForClient($recordId);
-        }
-        
-        // Recalculate next due date if not set in record
-        if (!$tracking['next_due_date'] && $tracking['latest_coverage_year']) {
-            $tracking['next_due_date'] = getNextDueDateForClient($recordId);
+function setFlashMessage($type, $message) {
+    initializeSession();
+    $_SESSION['flash_type']    = $type;
+    $_SESSION['flash_message'] = $message;
+}
+
+function exportToCSV($filename, $data) {
+    header('Content-Type: text/csv');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    $output = fopen('php://output', 'w');
+    if (count($data) > 0) {
+        fputcsv($output, array_keys((array)$data[0]));
+        foreach ($data as $row) {
+            fputcsv($output, (array)$row);
         }
     }
-    
-    return $tracking;
+    fclose($output);
+    exit();
 }
 
-/**
- * Update client payment summary in cemetery_records table
- * This should be called after payment insert/update/delete
- */
-function updateClientPaymentSummary($recordId) {
-    global $db;
-    
-    $tracking = getClientPaymentTracking($recordId);
-    
-    $db->query("UPDATE cemetery_records 
-                SET last_payment_date = :last_payment_date,
-                    last_payment_update = NOW(),
-                    outstanding_balance = :outstanding_balance,
-                    next_due_date = :next_due_date
-                WHERE id = :id");
-    
-    $db->bind(':last_payment_date', $tracking['last_payment_date']);
-    $db->bind(':outstanding_balance', $tracking['outstanding_balance']);
-    $db->bind(':next_due_date', $tracking['next_due_date']);
-    $db->bind(':id', $recordId);
-    
-    return $db->execute();
-}
-
-/**
- * Sync payment status between payments and cemetery_records tables
- * 
- * This function ensures that when a payment is updated, the corresponding
- * record's payment_status is also updated to maintain data consistency.
- * 
- * Logic:
- * - If payment_status = 'confirmed' or 'paid' → records.payment_status = 'Paid'
- * - If payment_status = 'partial' → records.payment_status = 'Partial'
- * - If payment_status = 'unpaid' → records.payment_status = 'Unpaid'
- * 
- * @param int $recordId The record ID to sync
- * @param string $paymentStatus The payment status from payments table
- * @return bool Success status
- */
-function syncPaymentStatusWithRecord($recordId, $paymentStatus) {
-    global $db;
-    
-    // Map payment status to record payment status
-    $recordPaymentStatus = 'Unpaid';
-    
-    if ($paymentStatus === 'confirmed' || $paymentStatus === 'paid') {
-        $recordPaymentStatus = 'Paid';
-    } elseif ($paymentStatus === 'partial') {
-        $recordPaymentStatus = 'Partial';
-    } else {
-        $recordPaymentStatus = 'Unpaid';
-    }
-    
-    // Update payment_status in cemetery_records table
-    $db->query("UPDATE cemetery_records 
-                SET payment_status = :payment_status,
-                    last_payment_update = NOW()
-                WHERE id = :record_id");
-    
-    $db->bind(':payment_status', $recordPaymentStatus);
-    $db->bind(':record_id', $recordId);
-    
-    return $db->execute();
-}
-
-/**
- * Check if a record exists before adding payment
- * Returns record info if exists, false otherwise
- */
-function checkRecordExists($recordId) {
-    global $db;
-    
-    $db->query("SELECT id, record_code, deceased_name, payer_name, lot_number, is_locked 
-                FROM cemetery_records WHERE id = :id");
-    $db->bind(':id', $recordId);
-    
-    return $db->single();
-}
-
-/**
- * Validate payment can be added for a record
- * Returns array with 'valid' boolean and 'error' message
- */
-function validatePaymentForRecord($recordId) {
-    $record = checkRecordExists($recordId);
-    
-    if (!$record) {
-        return ['valid' => false, 'error' => 'Record not found. Cannot add payment without an existing record.'];
-    }
-    
-    if ($record['is_locked']) {
-        return ['valid' => false, 'error' => 'Record is locked. Cannot add payment to a locked record.'];
-    }
-    
-    return ['valid' => true, 'error' => null, 'record' => $record];
-}
-
-/**
- * Get all records with payment summary for dropdowns
- * Sorted alphabetically by payer name
- */
-function getRecordsForPaymentDropdown() {
-    global $db;
-    
-    // Use a two-level subquery to avoid invalid use of group function
-    // First, get the MAX(date_paid) per record_id in an inner subquery
-    // Then, calculate next_due_date in the outer subquery
-    $db->query("SELECT 
-                    cr.id,
-                    cr.record_code,
-                    cr.deceased_name,
-                    cr.lot_number,
-                    cr.payer_name,
-                    cr.is_locked,
-                    COALESCE(payment_stats.total_paid, 0) as total_paid,
-                    COALESCE(payment_stats.outstanding, 0) as outstanding,
-                    payment_stats.next_due_date,
-                    payment_stats.latest_payment_status
-                FROM cemetery_records cr
-                LEFT JOIN (
-                    SELECT 
-                        p.record_id,
-                        SUM(CASE WHEN p.payment_status = 'confirmed' THEN p.amount ELSE 0 END) as total_paid,
-                        SUM(CASE WHEN p.payment_status IN ('pending', 'overdue') THEN p.amount ELSE 0 END) as outstanding,
-                        MAX(p.payment_status) as latest_payment_status,
-                        MAX(CASE WHEN p.payment_status = 'confirmed' THEN DATE_ADD(latest_dates.max_date_paid, INTERVAL 1 YEAR) END) as next_due_date
-                    FROM payments p
-                    LEFT JOIN (
-                        SELECT record_id, MAX(date_paid) as max_date_paid
-                        FROM payments
-                        WHERE payment_status = 'confirmed' AND date_paid IS NOT NULL
-                        GROUP BY record_id
-                    ) latest_dates ON p.record_id = latest_dates.record_id
-                    GROUP BY p.record_id
-                ) payment_stats ON cr.id = payment_stats.record_id
-                ORDER BY cr.payer_name ASC, cr.deceased_name ASC");
-    
-    return $db->resultSet();
-}
-
-/**
- * Search records by payer name, OR number, or other fields
- * Used for enhanced filtering
- */
-function searchRecordsAdvanced($searchTerm, $filters = []) {
-    global $db;
-    
-    $conditions = ["cr.deceased_name LIKE :search1 OR cr.payer_name LIKE :search2 OR cr.record_code LIKE :search3 OR cr.lot_number LIKE :search4"];
-    $params = [
-        ':search1' => "%$searchTerm%",
-        ':search2' => "%$searchTerm%",
-        ':search3' => "%$searchTerm%",
-        ':search4' => "%$searchTerm%"
-    ];
-    
-    // Add OR number search
-    $conditions[] = "p.or_number LIKE :search5";
-    $params[':search5'] = "%$searchTerm%";
-    
-    // Add payment year filter
-    if (!empty($filters['payment_year'])) {
-        $conditions[] = "p.coverage_year = :payment_year";
-        $params[':payment_year'] = $filters['payment_year'];
-    }
-    
-    // Add payment status filter
-    if (!empty($filters['payment_status'])) {
-        $conditions[] = "p.payment_status = :payment_status";
-        $params[':payment_status'] = $filters['payment_status'];
-    }
-    
-    // Add funeral date filter
-    if (!empty($filters['funeral_date_from'])) {
-        $conditions[] = "cr.date_of_burial >= :date_from";
-        $params[':date_from'] = $filters['funeral_date_from'];
-    }
-    if (!empty($filters['funeral_date_to'])) {
-        $conditions[] = "cr.date_of_burial <= :date_to";
-        $params[':date_to'] = $filters['funeral_date_to'];
-    }
-    
-    $whereClause = implode(' AND ', array_map(function($c) { return "($c)"; }, $conditions));
-    
-    $db->query("SELECT DISTINCT cr.*, 
-                    p.or_number as latest_or_number,
-                    p.payment_status as latest_payment_status,
-                    p.coverage_year as latest_coverage_year
-                FROM cemetery_records cr
-                LEFT JOIN payments p ON cr.id = p.record_id
-                WHERE $whereClause
-                ORDER BY cr.payer_name ASC, cr.deceased_name ASC");
-    
-    foreach ($params as $key => $value) {
-        $db->bind($key, $value);
-    }
-    
-    return $db->resultSet();
-}
-
-// ============================================
-// PAYMENTS 2 - ENHANCED PAYMENT STATUS FUNCTIONS
-// ============================================
-
-/**
- * Calculate payment status based on payment amount vs total due
- * This is the core function for Payments 2 feature
- * 
- * Logic:
- * - Payment Amount = 0 → Unpaid
- * - 0 < Payment Amount < Total Due → Partial
- * - Payment Amount >= Total Due → Paid
- * 
- * @param float $paymentAmount The payment amount
- * @param float|null $totalDue Optional total due amount (defaults to DEFAULT_MAINTENANCE_FEE)
- * @return string Payment status: 'unpaid', 'partial', or 'paid'
- */
-function calculatePaymentStatusByAmount($paymentAmount, $totalDue = null) {
-    if ($totalDue === null) {
-        $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    }
-    
-    $paymentAmount = floatval($paymentAmount);
-    
-    if ($paymentAmount == 0) {
-        return 'unpaid';
-    } elseif ($paymentAmount >= $totalDue) {
-        return 'paid';
-    } else {
-        return 'partial';
-    }
-}
-
-/**
- * Auto-detect if payment is overdue
- * Checks:
- * 1. If due_date < current date AND total paid < total due
- * 2. If coverage_year < current_year AND total paid < total due
- * 
- * @param int $recordId The record ID to check
- * @param string $coverageYear The coverage year of the payment
- * @param string|null $dueDate Optional due date override
- * @return bool True if overdue, false otherwise
- */
-function autoDetectOverdue($recordId, $coverageYear, $dueDate = null) {
-    global $db;
-    
-    $currentYear = date('Y');
-    $today = strtotime(date('Y-m-d'));
-    
-    // Check 1: Coverage year is in the past
-    if (intval($coverageYear) < $currentYear) {
-        // Get total paid for this record
-        $totalPaid = getTotalPaidForRecord($recordId);
-        $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-        
-        if ($totalPaid < $totalDue) {
-            return true;
-        }
-    }
-    
-    // Check 2: Due date has passed
-    if ($dueDate !== null) {
-        $dueTimestamp = strtotime($dueDate);
-        if ($dueTimestamp < $today) {
-            // Get total paid for this record
-            $totalPaid = getTotalPaidForRecord($recordId);
-            $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-            
-            if ($totalPaid < $totalDue) {
-                return true;
-            }
-        }
-    }
-    
-    return false;
-}
-
-/**
- * Get total paid amount for a specific record (for payments 2)
- * Includes confirmed, paid, and partial payment statuses
- * @param int $recordId The record ID
- * @return float Total paid amount
- */
-function getTotalPaidForRecord($recordId) {
-    global $db;
-    
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid 
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status IN ('confirmed', 'paid', 'partial')");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    return floatval($result['total_paid'] ?? 0);
-}
-
-/**
- * Get complete payment tracking summary for a client record
- * Returns: last_payment_date, next_due_date, total_paid, remaining_balance
- * 
- * @param int $recordId The record ID
- * @return array Payment tracking details
- */
-function getPaymentTrackingSummary($recordId) {
-    global $db;
-    
-    $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    
-    // Get total paid - include confirmed, paid, AND partial
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid, 
-                MAX(date_paid) as last_payment_date,
-                MAX(updated_at) as last_payment_update,
-                MAX(coverage_year) as latest_coverage_year,
-                MAX(due_date) as latest_due_date
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status IN ('confirmed', 'paid', 'partial')");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    
-    $totalPaid = floatval($result['total_paid'] ?? 0);
-    $lastPaymentDate = $result['last_payment_date'] ?? null;
-    $lastPaymentUpdate = $result['last_payment_update'] ?? null;
-    $latestCoverageYear = $result['latest_coverage_year'] ?? null;
-    $latestDueDate = $result['latest_due_date'] ?? null;
-    
-    // Calculate remaining balance
-    $remainingBalance = max(0, $totalDue - $totalPaid);
-    
-    // Calculate next due date (1 year from last due date or current date)
-    $nextDueDate = null;
-    if ($latestDueDate) {
-        $nextDueDate = date('Y-m-d', strtotime($latestDueDate . ' + 1 year'));
-    } elseif ($lastPaymentDate) {
-        $nextDueDate = date('Y-m-d', strtotime($lastPaymentDate . ' + 1 year'));
-    } else {
-        // No payments yet, due date is 1 year from now
-        $nextDueDate = date('Y-m-d', strtotime('+ 1 year'));
-    }
-    
-    // Determine overall payment status
-    $isOverdue = false;
-    
-    // Check if overdue by due date
-    if ($latestDueDate && strtotime($latestDueDate) < time() && $totalPaid < $totalDue) {
-        $isOverdue = true;
-    }
-    
-    // Check if overdue by coverage year
-    if ($latestCoverageYear && intval($latestCoverageYear) < date('Y') && $totalPaid < $totalDue) {
-        $isOverdue = true;
-    }
-    
-    // Determine status based on amount
-    if ($isOverdue) {
-        $overallStatus = 'Overdue';
-    } elseif ($totalPaid >= $totalDue) {
-        $overallStatus = 'Paid';
-    } elseif ($totalPaid > 0) {
-        $overallStatus = 'Partial';
-    } else {
-        $overallStatus = 'Unpaid';
-    }
-    
-    return [
-        'last_payment_date' => $lastPaymentDate,
-        'last_payment_update' => $lastPaymentUpdate,
-        'next_due_date' => $nextDueDate,
-        'total_paid' => $totalPaid,
-        'total_due' => $totalDue,
-        'remaining_balance' => $remainingBalance,
-        'latest_coverage_year' => $latestCoverageYear,
-        'payment_status' => $overallStatus,
-        'is_overdue' => $isOverdue
-    ];
-}
-
-/**
- * Determine final payment status considering both amount and overdue detection
- * This combines calculatePaymentStatusByAmount and autoDetectOverdue
- * 
- * @param float $paymentAmount The payment amount being added
- * @param int $recordId The record ID
- * @param string $coverageYear The coverage year
- * @param string|null $dueDate Optional due date
- * @return string Final payment status
- */
-function determineFinalPaymentStatus($paymentAmount, $recordId, $coverageYear, $dueDate = null) {
-    // First, calculate status based on amount
-    $amountStatus = calculatePaymentStatusByAmount($paymentAmount);
-    
-    // If amount status is 'paid' (full payment), return 'paid'
-    if ($amountStatus === 'paid') {
-        return 'paid';
-    }
-    
-    // If amount is partial or unpaid, check for overdue
-    // Get total paid including this payment
-    $currentTotalPaid = getTotalPaidForRecord($recordId);
-    $newTotalPaid = $currentTotalPaid + floatval($paymentAmount);
-    $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    
-    // Check if overdue
-    $isOverdue = false;
-    
-    // Check by coverage year
-    $currentYear = date('Y');
-    if (intval($coverageYear) < $currentYear && $newTotalPaid < $totalDue) {
-        $isOverdue = true;
-    }
-    
-    // Check by due date
-    if ($dueDate !== null && strtotime($dueDate) < time() && $newTotalPaid < $totalDue) {
-        $isOverdue = true;
-    }
-    
-    if ($isOverdue) {
-        return 'overdue';
-    }
-    
-    // Return amount-based status
-    return $amountStatus;
-}
-
-/**
- * Trigger automated reminders for payments
- * This can be called by cron job or manually
- * 
- * @param string $type 'upcoming' or 'overdue'
- * @param int $days Number of days to look ahead (for upcoming)
- * @return array Results of reminder sending
- */
-function triggerPaymentReminders($type = 'upcoming', $days = 7) {
-    global $db;
-    
-    $results = [
-        'total' => 0,
-        'sent' => 0,
-        'failed' => 0,
-        'errors' => []
-    ];
-    
-    if ($type === 'overdue') {
-        // Get overdue payments
-        $db->query("SELECT p.*, cr.deceased_name, cr.lot_number, cr.payer_name, cr.payer_contact, cr.payer_email
-                    FROM payments p 
-                    JOIN cemetery_records cr ON p.record_id = cr.id
-                    WHERE p.due_date < CURDATE() 
-                    AND p.payment_status NOT IN ('confirmed', 'paid', 'cancelled')");
-    } else {
-        // Get upcoming payments (due within X days)
-        $db->query("SELECT p.*, cr.deceased_name, cr.lot_number, cr.payer_name, cr.payer_contact, cr.payer_email
-                    FROM payments p 
-                    JOIN cemetery_records cr ON p.record_id = cr.id
-                    WHERE p.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL :days DAY)
-                    AND p.payment_status NOT IN ('confirmed', 'paid', 'cancelled')");
-        $db->bind(':days', $days);
-    }
-    
-    $payments = $db->resultSet();
-    $results['total'] = count($payments);
-    
-    foreach ($payments as $payment) {
-        // Skip if no contact info
-        if (empty($payment['payer_contact']) && empty($payment['payer_email'])) {
-            continue;
-        }
-        
-        $message = '';
-        
-        if ($type === 'overdue') {
-            $daysOverdue = floor((time() - strtotime($payment['due_date'])) / (60 * 60 * 24));
-            $message = "Your cemetery payment for {$payment['deceased_name']} (Lot: {$payment['lot_number']}) is {$daysOverdue} days overdue. Amount: " . formatCurrency($payment['amount']) . ". Please settle immediately.";
-        } else {
-            $daysUntil = floor((strtotime($payment['due_date']) - time()) / (60 * 60 * 24));
-            $message = "Reminder: Your cemetery payment for {$payment['deceased_name']} (Lot: {$payment['lot_number']}) is due in {$daysUntil} days. Amount: " . formatCurrency($payment['amount']);
-        }
-        
-        // Send email reminder if available
-        if (!empty($payment['payer_email'])) {
-            $emailSent = sendPaymentReminderEmail(
-                $payment['payer_email'],
-                [
-                    'or_number' => $payment['or_number'],
-                    'amount' => $payment['amount'],
-                    'due_date' => $payment['due_date'],
-                    'deceased_name' => $payment['deceased_name'],
-                    'lot_number' => $payment['lot_number'],
-                    'days_overdue' => ($type === 'overdue') ? abs($daysOverdue) : 0,
-                    'days_until_due' => ($type === 'upcoming') ? $daysUntil : 0
-                ],
-                ($type === 'overdue')
-            );
-            
-            if ($emailSent) {
-                $results['sent']++;
-            } else {
-                $results['failed']++;
-            }
-        }
-        
-        // SMS reminder would go here if phone number available
-        // if (!empty($payment['payer_contact'])) { ... }
-    }
-    
-    return $results;
-}
-
-// ============================================
-// NEW RECORD & PAYMENT FORM ENHANCEMENT FUNCTIONS
-// ============================================
-
-/**
- * Calculate initial payment status based on payment amount
- * Used when creating a new record with initial payment
- * 
- * Logic:
- * - 0 → Unpaid
- * - Partial (any amount < total due) → Partial
- * - Full (amount >= total due) → Paid (confirmed)
- * 
- * @param float $paymentAmount The payment amount entered
- * @param float|null $totalDue Optional custom total due amount
- * @return string Payment status: 'unpaid', 'partial', or 'confirmed'
- */
-function calculateInitialPaymentStatus($paymentAmount, $totalDue = null) {
-    if ($totalDue === null) {
-        $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    }
-    
-    $paymentAmount = floatval($paymentAmount);
-    
-    if ($paymentAmount == 0) {
-        return 'unpaid';
-    } elseif ($paymentAmount >= $totalDue) {
-        return 'confirmed'; // Paid in full
-    } else {
-        return 'partial';
-    }
-}
-
-/**
- * Calculate due date from payment year and optional payment date
- * Due date is 1 year from the payment date
- * 
- * @param int $coverageYear The coverage/payment year
- * @param string|null $paymentDate Optional payment date (defaults to today)
- * @return string Due date in YYYY-MM-DD format
- */
-function calculateDueDateFromYear($coverageYear, $paymentDate = null) {
-    if ($paymentDate === null) {
-        $paymentDate = date('Y-m-d');
-    }
-    
-    // Due date is 1 year from payment date
-    return date('Y-m-d', strtotime($paymentDate . ' +1 year'));
-}
-
-/**
- * Get the calculated payment status for display purposes
- * Considers total paid vs total due, and checks for overdue
- * 
- * @param int $recordId The record ID to check
- * @return string Payment status: 'Paid', 'Partial', 'Unpaid', or 'Overdue'
- */
-function getDisplayPaymentStatus($recordId) {
-    global $db;
-    
-    $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    
-    // Get total paid for this record
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid 
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed'");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    $totalPaid = floatval($result['total_paid'] ?? 0);
-    
-    // Get the latest due date and check if overdue
-    $db->query("SELECT due_date, coverage_year FROM payments 
-                WHERE record_id = :record_id 
-                ORDER BY date_paid DESC LIMIT 1");
-    $db->bind(':record_id', $recordId);
-    $latestPayment = $db->single();
-    
-    // Check if overdue
-    if ($latestPayment && !empty($latestPayment['due_date'])) {
-        $dueDate = strtotime($latestPayment['due_date']);
-        $now = time();
-        
-        // Also check coverage year
-        $currentYear = date('Y');
-        $coverageYear = intval($latestPayment['coverage_year'] ?? 0);
-        
-        // If past due date OR coverage year is in the past, mark as overdue
-        if (($dueDate < $now && $totalPaid < $totalDue) || ($coverageYear < $currentYear && $totalPaid < $totalDue)) {
-            return 'Overdue';
-        }
-    }
-    
-    // Calculate status based on amount
-    if ($totalPaid >= $totalDue) {
-        return 'Paid';
-    } elseif ($totalPaid > 0) {
-        return 'Partial';
-    } else {
-        return 'Unpaid';
-    }
-}
-
-/**
- * Calculate and return payment status details for display
- * Returns an array with status, total_paid, total_due, and outstanding
- * 
- * @param int $recordId The record ID to check
- * @return array Payment status details
- */
-function getPaymentStatusDetails($recordId) {
-    global $db;
-    
-    $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    
-    // Get total paid for this record
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid 
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status = 'confirmed'");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    $totalPaid = floatval($result['total_paid'] ?? 0);
-    
-    // Get the latest due date and coverage year
-    $db->query("SELECT due_date, coverage_year, MAX(date_paid) as last_payment_date
-                FROM payments 
-                WHERE record_id = :record_id");
-    $db->bind(':record_id', $recordId);
-    $latestPayment = $db->single();
-    
-    $isOverdue = false;
-    $nextDueDate = null;
-    
-    if ($latestPayment && !empty($latestPayment['due_date'])) {
-        $dueDate = strtotime($latestPayment['due_date']);
-        $now = time();
-        
-        // Check if overdue by due date
-        if ($dueDate < $now) {
-            $isOverdue = true;
-        }
-        
-        // Also check coverage year
-        $currentYear = date('Y');
-        $coverageYear = intval($latestPayment['coverage_year'] ?? 0);
-        
-        if ($coverageYear < $currentYear && $totalPaid < $totalDue) {
-            $isOverdue = true;
-        }
-        
-        // Calculate next due date (1 year from last due date)
-        $nextDueDate = date('Y-m-d', strtotime($latestPayment['due_date'] . ' +1 year'));
-    }
-    
-    $outstanding = max(0, $totalDue - $totalPaid);
-    
-    // Determine status
-    if ($isOverdue) {
-        $status = 'Overdue';
-    } elseif ($totalPaid >= $totalDue) {
-        $status = 'Paid';
-    } elseif ($totalPaid > 0) {
-        $status = 'Partial';
-    } else {
-        $status = 'Unpaid';
-    }
-    
-    return [
-        'status' => $status,
-        'total_paid' => $totalPaid,
-        'total_due' => $totalDue,
-        'outstanding' => $outstanding,
-        'last_payment_date' => $latestPayment['last_payment_date'] ?? null,
-        'due_date' => $latestPayment['due_date'] ?? null,
-        'next_due_date' => $nextDueDate,
-        'coverage_year' => $latestPayment['coverage_year'] ?? null,
-        'is_overdue' => $isOverdue
-    ];
-}
-
-/**
- * Auto-update payment status based on total payments vs total due
- * This should be called after adding a new payment to a record
- * 
- * @param int $recordId The record ID to update
- * @return bool Success status
- */
-function autoUpdatePaymentStatus($recordId) {
-    global $db;
-    
-    $totalDue = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
-    
-    // Get total paid for this record - include confirmed, paid, AND partial
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total_paid, MAX(due_date) as latest_due_date
-                FROM payments 
-                WHERE record_id = :record_id AND payment_status IN ('confirmed', 'paid', 'partial')");
-    $db->bind(':record_id', $recordId);
-    $result = $db->single();
-    $totalPaid = floatval($result['total_paid'] ?? 0);
-    $latestDueDate = $result['latest_due_date'] ?? null;
-    
-    // Determine new status
-    $newStatus = 'unpaid';
-    if ($totalPaid >= $totalDue) {
-        $newStatus = 'confirmed'; // Fully paid
-    } elseif ($totalPaid > 0) {
-        $newStatus = 'partial';
-    }
-    
-    // Check for overdue (if not fully paid and past due date)
-    if ($latestDueDate && strtotime($latestDueDate) < time() && $newStatus !== 'confirmed') {
-        $newStatus = 'overdue';
-    }
-    
-    // Also check coverage year
-    $currentYear = date('Y');
-    $db->query("SELECT MAX(coverage_year) as latest_year FROM payments WHERE record_id = :record_id");
-    $db->bind(':record_id', $recordId);
-    $yearResult = $db->single();
-    $latestYear = intval($yearResult['latest_year'] ?? 0);
-    
-    if ($latestYear < $currentYear && $newStatus !== 'confirmed') {
-        $newStatus = 'overdue';
-    }
-    
-    // Update all pending/partial payments for this record
-    $db->query("UPDATE payments 
-                SET payment_status = :status 
-                WHERE record_id = :record_id 
-                AND payment_status NOT IN ('confirmed', 'cancelled')");
-    $db->bind(':status', $newStatus);
-    $db->bind(':record_id', $recordId);
-    
-    return $db->execute();
-}
-
-/**
- * Get all payment years from payments table
- * Used for filtering dropdowns
- * 
- * @return array Array of years
- */
-function getAllPaymentYears() {
-    global $db;
-    
-    $db->query("SELECT DISTINCT coverage_year FROM payments ORDER BY coverage_year DESC");
-    $results = $db->resultSet();
-    
-    return array_map(function($row) {
-        return $row['coverage_year'];
-    }, $results);
-}
-
-
-
-/**
- * Get records with sorting options
- * 
- * @param string $sortBy Field to sort by (payer_name, or_number, date_of_burial, created_at)
- * @param string $sortOrder Sort order (ASC or DESC)
- * @return array Records
- */
-function getRecordsSorted($sortBy = 'payer_name', $sortOrder = 'ASC') {
-    global $db;
-    
-    // Validate sortBy to prevent SQL injection
-    $allowedSortFields = ['payer_name', 'or_number', 'date_of_burial', 'created_at', 'deceased_name'];
-    if (!in_array($sortBy, $allowedSortFields)) {
-        $sortBy = 'payer_name';
-    }
-    
-    // Validate sortOrder
-    $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
-    
-    // Build query with LEFT JOIN to get OR number
-    $query = "SELECT cr.*, 
-                    p.or_number as latest_or_number,
-                    p.amount as last_payment_amount,
-                    p.date_paid as last_payment_date,
-                    p.payment_status as last_payment_status,
-                    p.coverage_year as last_coverage_year
-              FROM cemetery_records cr
-              LEFT JOIN (
-                  SELECT record_id, or_number, amount, date_paid, payment_status, coverage_year
-                  FROM payments
-                  WHERE (record_id, date_paid) IN (
-                      SELECT record_id, MAX(date_paid)
-                      FROM payments
-                      WHERE payment_status = 'confirmed'
-                      GROUP BY record_id
-                  )
-              ) p ON cr.id = p.record_id
-              ORDER BY";
-              
-    
-    // Add sorting based on field
-    switch ($sortBy) {
-        case 'or_number':
-            $query .= " p.or_number $sortOrder, cr.payer_name ASC";
-            break;
-        case 'date_of_burial':
-            $query .= " cr.date_of_burial $sortOrder, cr.payer_name ASC";
-            break;
-        case 'created_at':
-            $query .= " cr.created_at $sortOrder, cr.payer_name ASC";
-            break;
-        case 'deceased_name':
-            $query .= " cr.deceased_name $sortOrder, cr.payer_name ASC";
-            break;
-        case 'payer_name':
-        default:
-            $query .= " cr.payer_name $sortOrder, cr.created_at DESC";
-            break;
-    }
-    
-    $db->query($query);
-    return $db->resultSet();
-    
+function generatePDFReport($type, $data) {
+    // Placeholder for TCPDF/DomPDF integration
+    return true;
 }

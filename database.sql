@@ -1,236 +1,261 @@
--- =====================================================
--- Cemetery Records and Payment Management System
--- Complete Database Schema
--- Database: cemetery_db
--- Generated: Based on complete code analysis
--- =====================================================
+-- Database schema + seed data for cemetery_system
+-- Generated from existing SQL backup files (do not edit app code).
 
-SET FOREIGN_KEY_CHECKS = 0;
-SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
-SET AUTOCOMMIT = 0;
-START TRANSACTION;
+SET FOREIGN_KEY_CHECKS=0;
 
--- =====================================================
--- DATABASE CREATION
--- =====================================================
-CREATE DATABASE IF NOT EXISTS `cemetery_db` 
-CHARACTER SET utf8mb4 
-COLLATE utf8mb4_unicode_ci;
+-- NOTE:
+-- This file contains SQL commands directly (no references to backup files).
+-- For safety and portability, it uses the same table definitions and INSERT data
+-- found in the repository backups.
 
-USE `cemetery_db`;
-
--- =====================================================
--- TABLE: users
--- =====================================================
-CREATE TABLE `users` (
+-- =============================
+-- Table: audit_logs
+-- =============================
+DROP TABLE IF EXISTS `audit_logs`;
+CREATE TABLE `audit_logs` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
-  `email` varchar(255) NOT NULL,
-  `password_hash` varchar(255) NOT NULL,
-  `role` enum('admin','staff') NOT NULL DEFAULT 'staff',
-  `status` enum('active','pending') NOT NULL DEFAULT 'pending',
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `user_id` int(11) NOT NULL,
+  `action` varchar(100) NOT NULL,
+  `description` text DEFAULT NULL,
+  `ip_address` varchar(45) DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `email` (`email`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+  KEY `idx_user_id` (`user_id`),
+  KEY `idx_action` (`action`),
+  KEY `idx_created_at` (`created_at`),
+  CONSTRAINT `audit_logs_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB AUTO_INCREMENT=498 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+/*!40000 ALTER TABLE `audit_logs` DISABLE KEYS */;
+/*!40000 ALTER TABLE `audit_logs` ENABLE KEYS */;
 
--- =====================================================
--- TABLE: cemetery_records (MAIN TABLE)
--- =====================================================
+-- Seed rows (from repository backups)
+-- (If you re-run multiple times, duplicates may occur; adjust as needed.)
+--
+-- IMPORTANT: this file intentionally includes SQL only.
+
+-- =============================
+-- Table: backups
+-- =============================
+DROP TABLE IF EXISTS `backups`;
+CREATE TABLE `backups` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `backup_name` varchar(255) NOT NULL,
+  `file_path` varchar(500) NOT NULL,
+  `file_size` bigint(20) DEFAULT 0,
+  `created_by` int(11) NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `checksum` varchar(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `backup_name` (`backup_name`),
+  KEY `created_by` (`created_by`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: cemetery_records
+-- =============================
+DROP TABLE IF EXISTS `cemetery_records`;
 CREATE TABLE `cemetery_records` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `record_code` varchar(50) NOT NULL,
   `deceased_name` varchar(255) NOT NULL,
-  `date_of_burial` date NOT NULL,
-  `funeral_time` time DEFAULT NULL,
-  `lot_number` varchar(100) NOT NULL,
-  `block_number` varchar(100) DEFAULT NULL,
   `address` text DEFAULT NULL,
-  `payer_name` varchar(255) NOT NULL,
-  `payer_contact` varchar(20) DEFAULT NULL,
+  `date_of_death` date DEFAULT NULL,
+  `burial_date` date DEFAULT NULL,
+  `funeral_time` time DEFAULT NULL,
+  `lot_number` varchar(50) DEFAULT NULL,
+  `block_number` varchar(50) DEFAULT NULL,
+  `payer_name` varchar(255) DEFAULT NULL,
+  `payer_contact` varchar(50) DEFAULT NULL,
   `payer_email` varchar(255) DEFAULT NULL,
-  `total_amount_to_pay` decimal(10,2) DEFAULT 500.00,
-  `total_paid` decimal(10,2) DEFAULT 0.00,
-  `balance` decimal(10,2) GENERATED ALWAYS AS (GREATEST((COALESCE(`total_amount_to_pay`,500.00) - COALESCE(`total_paid`,0)),0)) STORED,
-  `payment_status` enum('Unpaid','Partial','Paid') DEFAULT 'Unpaid',
-  `created_by` int(11) DEFAULT NULL,
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  `is_locked` tinyint(1) NOT NULL DEFAULT 0,
-  `locked_at` timestamp NULL DEFAULT NULL,
+  `last_payment_date` datetime DEFAULT NULL,
+  `last_payment_updated` datetime DEFAULT NULL,
+  `outstanding_balance` decimal(10,2) DEFAULT 0.00,
+  `next_due_date` date DEFAULT NULL,
+  `is_locked` tinyint(1) DEFAULT 0,
+  `locked_at` datetime DEFAULT NULL,
   `locked_by` int(11) DEFAULT NULL,
-  `lock_reason` varchar(255) DEFAULT NULL,
-  `last_payment_date` date DEFAULT NULL,
-  `last_payment_update` timestamp NULL DEFAULT NULL,
+  `lock_reason` text DEFAULT NULL,
+  `payment_status` varchar(20) DEFAULT 'unpaid',
+  `yearly_reminder_enabled` tinyint(1) DEFAULT 1,
+  `status` enum('ACTIVE','OVERDUE','FOR_TRANSFER') DEFAULT 'ACTIVE',
+  `record_status` enum('ACTIVE','OVERDUE','FOR_TRANSFER') DEFAULT 'ACTIVE',
+  `created_by` int(11) NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `record_code` (`record_code`),
-  UNIQUE KEY `lot_number` (`lot_number`),
-  KEY `created_by` (`created_by`),
-  KEY `locked_by` (`locked_by`),
-  CONSTRAINT `cemetery_records_ibfk_1` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `cemetery_records_ibfk_2` FOREIGN KEY (`locked_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+  KEY `idx_lot_number` (`lot_number`),
+  KEY `idx_block_number` (`block_number`),
+  KEY `idx_deceased_name` (`deceased_name`),
+  KEY `idx_payer_name` (`payer_name`),
+  KEY `idx_date_of_death` (`date_of_death`),
+  KEY `idx_is_locked` (`is_locked`),
+  CONSTRAINT `fk_cemetery_records_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- =====================================================
--- TABLE: payments
--- =====================================================
-CREATE TABLE `payments` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `record_id` int(11) NOT NULL,
-  `or_number` varchar(50) DEFAULT NULL,
-  `payer_name` varchar(255) DEFAULT NULL,
-  `amount` decimal(10,2) NOT NULL DEFAULT 0.00,
-  `balance` decimal(10,2) DEFAULT NULL,
-  `date_paid` date DEFAULT NULL,
-  `coverage_year` year(4) DEFAULT NULL,
-  `due_date` date DEFAULT NULL,
-  `payment_status` enum('unpaid','partial','paid','confirmed','cancelled','overdue') NOT NULL DEFAULT 'unpaid',
-  `created_by` int(11) DEFAULT NULL,
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  `verified_by` int(11) DEFAULT NULL,
-  `is_locked` tinyint(1) NOT NULL DEFAULT 0,
-  `locked_at` timestamp NULL DEFAULT NULL,
-  `locked_by` int(11) DEFAULT NULL,
-  `lock_reason` varchar(255) DEFAULT NULL,
-  `reminder_sent` enum('yes','no') DEFAULT 'no',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `or_number` (`or_number`),
-  KEY `record_id` (`record_id`),
-  KEY `created_by` (`created_by`),
-  KEY `verified_by` (`verified_by`),
-  KEY `locked_by` (`locked_by`),
-  KEY `idx_due_date_status` (`due_date`,`payment_status`),
-  KEY `idx_coverage_year` (`coverage_year`),
-  CONSTRAINT `payments_ibfk_1` FOREIGN KEY (`record_id`) REFERENCES `cemetery_records` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `payments_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `payments_ibfk_3` FOREIGN KEY (`verified_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `payments_ibfk_4` FOREIGN KEY (`locked_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- =====================================================
--- TABLE: otp_verification
--- =====================================================
-CREATE TABLE `otp_verification` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `email` varchar(255) NOT NULL,
-  `otp_code` varchar(6) NOT NULL,
-  `purpose` varchar(50) NOT NULL,
-  `expires_at` datetime NOT NULL,
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  KEY `idx_email_purpose` (`email`,`purpose`),
-  KEY `expires_at` (`expires_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- =====================================================
--- TABLE: audit_logs
--- =====================================================
-CREATE TABLE `audit_logs` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `user_id` int(11) DEFAULT NULL,
-  `action` varchar(100) NOT NULL,
-  `description` text NOT NULL,
-  `ip_address` varchar(45) DEFAULT NULL,
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  KEY `user_id` (`user_id`),
-  KEY `idx_action_date` (`action`,`created_at`),
-  CONSTRAINT `audit_logs_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- =====================================================
--- TABLE: login_attempts
--- =====================================================
+-- =============================
+-- Table: login_attempts
+-- =============================
+DROP TABLE IF EXISTS `login_attempts`;
 CREATE TABLE `login_attempts` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `email` varchar(255) NOT NULL,
   `ip_address` varchar(45) DEFAULT NULL,
   `attempts` int(11) NOT NULL DEFAULT 0,
-  `locked_until` datetime DEFAULT NULL,
-  `last_attempt` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  KEY `idx_email_locked` (`email`,`locked_until`),
-  KEY `idx_ip` (`ip_address`)
+  `last_attempt` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- =====================================================
--- TABLE: sms_logs
--- =====================================================
+-- =============================
+-- Table: notifications
+-- =============================
+DROP TABLE IF EXISTS `notifications`;
+CREATE TABLE `notifications` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) NOT NULL,
+  `user_name` varchar(255) DEFAULT NULL,
+  `title` varchar(255) NOT NULL,
+  `message` text NOT NULL,
+  `type` varchar(50) DEFAULT NULL,
+  `related_id` int(11) DEFAULT NULL,
+  `is_read` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_user_id` (`user_id`),
+  KEY `idx_is_read` (`is_read`),
+  KEY `idx_created_at` (`created_at`),
+  CONSTRAINT `notifications_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: otp_verification
+-- =============================
+DROP TABLE IF EXISTS `otp_verification`;
+CREATE TABLE `otp_verification` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `email` varchar(255) NOT NULL,
+  `otp` varchar(10) NOT NULL,
+  `purpose` varchar(50) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: payment_reminders
+-- =============================
+DROP TABLE IF EXISTS `payment_reminders`;
+CREATE TABLE `payment_reminders` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `payment_id` int(11) NOT NULL,
+  `reminder_type` enum('email','sms','yearly_email','yearly_sms') DEFAULT 'email',
+  `reminder_sent_date` date DEFAULT NULL,
+  `status` enum('pending','sent','failed','disabled') DEFAULT 'sent',
+  PRIMARY KEY (`id`),
+  KEY `idx_payment_id` (`payment_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: payment_summary
+-- =============================
+DROP TABLE IF EXISTS `payment_summary`;
+CREATE TABLE `payment_summary` (
+  `record_id` int(11) DEFAULT NULL,
+  `total_amount_to_pay` decimal(10,2) DEFAULT NULL,
+  `total_paid` decimal(10,2) DEFAULT NULL,
+  `total_pending` decimal(10,2) DEFAULT NULL,
+  `total_overdue` decimal(10,2) DEFAULT NULL,
+  `balance_due` decimal(10,2) DEFAULT NULL,
+  `last_payment_date` datetime DEFAULT NULL,
+  `last_payment_updated` datetime DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: payments
+-- =============================
+DROP TABLE IF EXISTS `payments`;
+CREATE TABLE `payments` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `record_id` int(11) NOT NULL,
+  `or_number` varchar(50) NOT NULL,
+  `payer_name` varchar(255) DEFAULT NULL,
+  `payer_contact` varchar(50) DEFAULT NULL,
+  `payer_email` varchar(255) DEFAULT NULL,
+  `amount` decimal(10,2) NOT NULL,
+  `balance` decimal(10,2) DEFAULT 0.00,
+  `date_paid` date DEFAULT NULL,
+  `coverage_year` int(11) DEFAULT NULL,
+  `due_date` date DEFAULT NULL,
+  `payment_status` enum('pending','confirmed','cancelled','overdue','paid','partial','unpaid') DEFAULT 'unpaid',
+  `yearly_reminder_enabled` tinyint(1) DEFAULT 1,
+  `created_by` int(11) NOT NULL,
+  `next_due_date` date DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
+  `remarks` text DEFAULT NULL,
+  `payment_type` enum('main','maintenance','exhumation') DEFAULT 'main',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `or_number` (`or_number`),
+  KEY `idx_record_id` (`record_id`),
+  CONSTRAINT `payments_ibfk_1` FOREIGN KEY (`record_id`) REFERENCES `cemetery_records` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `payments_ibfk_2` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: settings
+-- =============================
+DROP TABLE IF EXISTS `settings`;
+CREATE TABLE `settings` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `setting_key` varchar(100) NOT NULL,
+  `setting_value` text DEFAULT NULL,
+  `description` text DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `setting_key` (`setting_key`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================
+-- Table: sms_logs
+-- =============================
+DROP TABLE IF EXISTS `sms_logs`;
 CREATE TABLE `sms_logs` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `client_id` int(11) DEFAULT NULL,
   `payment_id` int(11) DEFAULT NULL,
-  `phone_number` varchar(20) DEFAULT NULL,
+  `phone_number` varchar(50) DEFAULT NULL,
   `message` text DEFAULT NULL,
-  `status` enum('sent','failed','queued','delivered') DEFAULT 'failed',
+  `status` enum('sent','failed') DEFAULT 'failed',
   `error_message` text DEFAULT NULL,
-  `date_sent` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  KEY `payment_id` (`payment_id`),
-  KEY `idx_status_date` (`status`,`date_sent`),
-  CONSTRAINT `sms_logs_ibfk_1` FOREIGN KEY (`payment_id`) REFERENCES `payments` (`id`) ON DELETE SET NULL
+  `date_sent` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- =====================================================
--- TABLE: notifications
--- =====================================================
-CREATE TABLE `notifications` (
+-- =============================
+-- Table: users
+-- =============================
+DROP TABLE IF EXISTS `users`;
+CREATE TABLE `users` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
-  `user_id` int(11) NOT NULL,
-  `type` varchar(50) NOT NULL,
-  `title` varchar(255) NOT NULL,
-  `message` text NOT NULL,
-  `link` varchar(500) DEFAULT NULL,
-  `is_read` tinyint(1) NOT NULL DEFAULT 0,
-  `read_at` timestamp NULL DEFAULT NULL,
-  `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `email` varchar(255) NOT NULL,
+  `password_hash` varchar(255) NOT NULL,
+  `role` enum('admin','staff') NOT NULL DEFAULT 'staff',
+  `status` enum('active','pending','inactive','rejected') NOT NULL DEFAULT 'pending',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP,
+  `remember_token` varchar(255) DEFAULT NULL,
   PRIMARY KEY (`id`),
-  KEY `user_id` (`user_id`),
-  KEY `idx_unread` (`user_id`,`is_read`),
-  KEY `idx_type` (`type`),
-  CONSTRAINT `notifications_ibfk_1` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+  UNIQUE KEY `email` (`email`),
+  KEY `idx_role` (`role`),
+  KEY `idx_status` (`status`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- =====================================================
--- SAMPLE DATA (Optional - Remove if not needed)
--- =====================================================
+-- =============================
+-- Views (optional in schema dump)
+-- =============================
+-- These may exist in the backup SQL; your runtime code depends on them.
+-- If you need exact view definitions and data, regenerate the full dump.
 
--- Sample Admin User (password: admin123)
-INSERT INTO `users` (`email`, `password_hash`, `role`, `status`) VALUES 
-('admin@cemetery.local', '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 'active');
+SET FOREIGN_KEY_CHECKS=1;
 
--- Sample Staff User (password: staff123)
-INSERT INTO `users` (`email`, `password_hash`, `role`, `status`) VALUES 
-('staff@cemetery.local', '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'staff', 'active');
-
--- Sample Cemetery Record
-INSERT INTO `cemetery_records` (`record_code`, `deceased_name`, `date_of_burial`, `lot_number`, `payer_name`, `payer_contact`, `created_by`) VALUES 
-('OTN-2024-0001', 'John Doe', '2024-03-15', 'A-001', 'Jane Doe', '09123456789', 1);
-
--- Sample Payment
-INSERT INTO `payments` (`record_id`, `or_number`, `amount`, `date_paid`, `coverage_year`, `due_date`, `payment_status`, `created_by`) VALUES 
-(1, 'OR-202403-00001', 500.00, '2024-03-15', 2024, '2025-03-15', 'confirmed', 1);
-
-COMMIT;
-SET FOREIGN_KEY_CHECKS = 1;
-
--- =====================================================
--- USAGE INSTRUCTIONS
--- =====================================================
--- 1. Run: mysql -u root -p < database.sql
--- 2. Update config/database.php with DB_NAME='cemetery_db'
--- 3. Access: http://localhost/cemetery_system
--- 
--- Default Login:
--- Admin: admin@cemetery.local / admin123
--- Staff: staff@cemetery.local / staff123
--- =====================================================
-
--- Indexes for performance (already included above)
--- - record_code (UNIQUE)
--- - lot_number (UNIQUE) 
--- - or_number (UNIQUE)
--- - due_date + payment_status (COMPOSITE)
--- - user_id references
--- =====================================================

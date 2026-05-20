@@ -4,6 +4,11 @@
  * Cemetery Records and Payment Management System
  */
 
+
+
+define('BASE_URL', 'http://localhost/cemetery_system');
+
+
 // Site Configuration
 define('SITE_NAME', 'Cemetery Records Management System');
 define('SITE_URL', 'http://localhost/cemetery_system');
@@ -38,7 +43,7 @@ define('MONTHLY_MAINTENANCE_FEE', 100.00);
 define('DEFAULT_MAINTENANCE_FEE', 500.00); // Annual maintenance ₱500
 define('NICHE_ACQUISITION_FEE', 12400.00); // One-time niche ₱12,400
 define('EXHUMATION_FEE', 220.00); // Exhumation ₱220
-define('PENALTY_RATE', 0.25); // 25% penalty on overdue
+ // 25% penalty on overdue
 define('NEW_BURIAL_YEARS_UPFRONT', 5); // RULE 1: First 5 years upfront
 define('OVERDUE_YEARS', 3); // RULE 3: 3 years unpaid = OVERDUE
 define('FOR_COLOMBARIUM_YEARS', 6); // Beyond 3yr = FOR TRANSFER TO COLUMBARIUM

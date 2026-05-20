@@ -29,6 +29,7 @@ if (isset($_SESSION['user_id'])) {
 
 // Destroy session
 session_unset();
+clearRememberToken($_SESSION['user_id'] ?? null);
 session_destroy();
 
 // Redirect to home

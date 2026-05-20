@@ -1,276 +1,334 @@
 <?php
 /**
- * Staff - My Profile
+ * Staff — My Profile
+ * Styled to match admin panel.
  */
-require_once __DIR__ . '/templates/auth_guard.php';
+
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../config/constants.php';
 require_once __DIR__ . '/../config/functions.php';
 
-$pageTitle  = 'My Profile';
-$error      = '';
-$success    = '';
-$userId     = (int)$_SESSION['user_id'];
+requireStaff();
 
-// Fetch current staff data
-$db->query("SELECT * FROM users WHERE id = :id AND role = 'staff'");
-$db->bind(':id', $userId);
-$staffUser = $db->single();
+$pageTitle = 'My Profile';
+global $db;
 
-if (!$staffUser) {
-    session_destroy();
-    header('Location: ../login.php');
+$userId  = getCurrentUserId();
+$user    = getUserById($userId);
+
+if (!$user) {
+    header('Location: dashboard.php');
     exit;
 }
 
-// Count contributions
-$db->query("SELECT COUNT(*) as cnt FROM cemetery_records WHERE created_by = :id");
-$db->bind(':id', $userId);
-$recordCount = (int)($db->single()['cnt'] ?? 0);
+$errors   = [];
+$success  = '';
+$tab      = $_GET['tab'] ?? 'profile';
 
-$db->query("SELECT COUNT(*) as cnt FROM payments WHERE created_by = :id");
-$db->bind(':id', $userId);
-$paymentCount = (int)($db->single()['cnt'] ?? 0);
-
-// Handle profile update
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $action = $_POST['action'] ?? '';
 
-    if ($action === 'update_profile') {
+    if (isset($_POST['update_profile'])) {
         $name  = sanitize($_POST['name']  ?? '');
         $email = sanitize($_POST['email'] ?? '');
-        $phone = sanitize($_POST['phone'] ?? '');
 
-        if (empty($name) || empty($email)) {
-            $error = 'Name and Email are required.';
-        } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $error = 'Please enter a valid email address.';
-        } else {
-            // Check email uniqueness (excluding self)
-            $db->query("SELECT id FROM users WHERE email = :email AND id != :id");
-            $db->bind(':email', $email); $db->bind(':id', $userId);
-            if ($db->single()) {
-                $error = 'That email is already in use by another account.';
+        if (empty($name))                $errors[] = 'Full name is required.';
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) $errors[] = 'A valid email address is required.';
+
+        if (empty($errors)) {
+            // Check email uniqueness (exclude self)
+            $db->query("SELECT id FROM users WHERE email=:email AND id!=:uid LIMIT 1");
+            $db->bind(':email', $email);
+            $db->bind(':uid',   $userId);
+            $dup = $db->single();
+            if ($dup) {
+                $errors[] = 'That email is already in use by another account.';
             } else {
-                $db->query("UPDATE users SET name = :name, email = :email, phone = :phone WHERE id = :id");
-                $db->bind(':name', $name); $db->bind(':email', $email);
-                $db->bind(':phone', $phone ?: null); $db->bind(':id', $userId);
-                $db->execute();
-                $_SESSION['email'] = $email;
-                $_SESSION['name']  = $name;
-                logAudit($userId, 'update_profile', 'Staff updated profile info');
-                $success = 'Profile updated successfully!';
-                $staffUser['name']  = $name;
-                $staffUser['email'] = $email;
-                $staffUser['phone'] = $phone;
+                $db->query("UPDATE users SET name=:name, email=:email WHERE id=:id");
+                $db->bind(':name',  $name);
+                $db->bind(':email', $email);
+                $db->bind(':id',    $userId);
+                if ($db->execute()) {
+                    $_SESSION['user_email'] = $email;
+                    $success = 'Profile updated successfully!';
+                    $user    = getUserById($userId);
+                    logAudit($userId, 'update_profile', "Updated name/email");
+                } else {
+                    $errors[] = 'Failed to update profile. Please try again.';
+                }
             }
         }
+        $tab = 'profile';
     }
 
-    if ($action === 'change_password') {
-        $currentPw = $_POST['current_password'] ?? '';
-        $newPw     = $_POST['new_password']     ?? '';
-        $confirmPw = $_POST['confirm_password'] ?? '';
+    if (isset($_POST['change_password'])) {
+        $current = $_POST['current_password'] ?? '';
+        $new     = $_POST['new_password']     ?? '';
+        $confirm = $_POST['confirm_password'] ?? '';
 
-        if (empty($currentPw) || empty($newPw) || empty($confirmPw)) {
-            $error = 'All password fields are required.';
-        } elseif (!password_verify($currentPw, $staffUser['password'])) {
-            $error = 'Current password is incorrect.';
-        } elseif ($newPw !== $confirmPw) {
-            $error = 'New passwords do not match.';
-        } elseif (strlen($newPw) < 8) {
-            $error = 'New password must be at least 8 characters long.';
-        } else {
-            $hashed = password_hash($newPw, PASSWORD_DEFAULT);
-            $db->query("UPDATE users SET password = :pw WHERE id = :id");
-            $db->bind(':pw', $hashed); $db->bind(':id', $userId);
-            $db->execute();
-            logAudit($userId, 'change_password', 'Staff changed password');
-            $success = 'Password changed successfully!';
+        if (!verifyPassword($current, $user['password'])) {
+            $errors[] = 'Current password is incorrect.';
+        } elseif (strlen($new) < 6) {
+            $errors[] = 'New password must be at least 6 characters.';
+        } elseif ($new !== $confirm) {
+            $errors[] = 'New passwords do not match.';
         }
+
+        if (empty($errors)) {
+            $hashed = hashPassword($new);
+            $db->query("UPDATE users SET password=:pw WHERE id=:id");
+            $db->bind(':pw', $hashed);
+            $db->bind(':id', $userId);
+            if ($db->execute()) {
+                $success = 'Password changed successfully!';
+                logAudit($userId, 'change_password', 'Changed own password');
+            } else {
+                $errors[] = 'Failed to change password.';
+            }
+        }
+        $tab = 'password';
     }
 }
 
-include_once __DIR__ . '/templates/header.php';
-$initial = strtoupper(substr($staffUser['name'] ?: $staffUser['email'], 0, 1));
-?>
+$name     = $user['name']       ?? '';
+$email    = $user['email']      ?? '';
+$role     = $user['role']       ?? 'staff';
+$status   = $user['status']     ?? 'active';
+$created  = $user['created_at'] ?? null;
+$initials = strtoupper(mb_substr($name, 0, 1))
+          . (strpos($name, ' ') !== false
+              ? strtoupper(mb_substr(substr($name, strpos($name, ' ') + 1), 0, 1))
+              : '');
 
-<div class="page-header-compact mb-3">
-    <div>
-        <h4 class="page-header-title"><i class="fas fa-user-circle me-2"></i>My Profile</h4>
-        <p class="page-header-subtitle mb-0">View and update your account information</p>
+// My activity counts
+$db->query("SELECT COUNT(*) as c FROM payments WHERE created_by=:uid AND status='confirmed'");
+$db->bind(':uid', $userId);
+$myConfirmed = (int)($db->single()['c'] ?? 0);
+
+$db->query("SELECT COUNT(*) as c FROM payments WHERE created_by=:uid AND status='pending'");
+$db->bind(':uid', $userId);
+$myPending = (int)($db->single()['c'] ?? 0);
+
+$db->query("SELECT COUNT(*) as c FROM cemetery_records WHERE created_by=:uid");
+$db->bind(':uid', $userId);
+$myRecords = (int)($db->single()['c'] ?? 0);
+?>
+<?php include __DIR__ . '/../templates/header.php'; ?>
+
+<style>
+.profile-banner {
+    background:linear-gradient(135deg,#059669 0%,#047857 60%,#065f46 100%);
+    border-radius:16px; padding:2rem; margin-bottom:1.5rem; color:#fff; position:relative; overflow:hidden;
+}
+.profile-banner::after {
+    content:''; position:absolute; right:-40px; top:-40px;
+    width:200px; height:200px; border-radius:50%; background:rgba(255,255,255,.06);
+}
+.profile-avatar {
+    width:80px; height:80px; border-radius:50%;
+    background:rgba(255,255,255,.2); border:3px solid rgba(255,255,255,.4);
+    display:flex; align-items:center; justify-content:center;
+    font-size:2rem; font-weight:900; color:#fff; flex-shrink:0;
+}
+.profile-banner h3 { color:#fff; margin:0; font-weight:800; }
+.profile-banner p  { color:rgba(255,255,255,.8); margin:0; font-size:.85rem; }
+.role-chip {
+    background:rgba(255,255,255,.2); border:1px solid rgba(255,255,255,.35);
+    color:#fff; border-radius:10px; padding:2px 12px;
+    font-size:.72rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em;
+}
+.stat-box {
+    background:rgba(255,255,255,.15); border:1px solid rgba(255,255,255,.25);
+    border-radius:10px; padding:.6rem 1.2rem; text-align:center;
+}
+.stat-box .sv { font-size:1.4rem; font-weight:900; line-height:1; }
+.stat-box .sl { font-size:.7rem; opacity:.8; }
+
+.profile-card { border-radius:14px; border:1px solid #e2e8f0; box-shadow:0 2px 12px rgba(0,0,0,.06); }
+.profile-nav .nav-link { border-radius:8px; font-weight:600; font-size:.85rem; color:#374151; }
+.profile-nav .nav-link.active { background:#059669; color:#fff; }
+
+.form-floating label { font-size:.85rem; }
+</style>
+
+<div class="container-fluid px-4">
+
+<!-- Profile Banner -->
+<div class="profile-banner mt-3">
+    <div class="d-flex align-items-center gap-3 flex-wrap">
+        <div class="profile-avatar"><?= htmlspecialchars($initials ?: '?') ?></div>
+        <div class="flex-grow-1">
+            <h3><?= htmlspecialchars($name) ?></h3>
+            <p><?= htmlspecialchars($email) ?></p>
+            <div class="d-flex gap-2 mt-2 flex-wrap align-items-center">
+                <span class="role-chip"><?= htmlspecialchars($role) ?></span>
+                <span class="role-chip" style="<?= $status === 'active' ? 'background:rgba(16,185,129,.3)' : 'background:rgba(239,68,68,.25)' ?>">
+                    <?= $status === 'active' ? '✅' : '⚫' ?> <?= ucfirst($status) ?>
+                </span>
+                <?php if ($created): ?>
+                <span style="font-size:.72rem;color:rgba(255,255,255,.7);">
+                    Member since <?= date('M j, Y', strtotime($created)) ?>
+                </span>
+                <?php endif; ?>
+            </div>
+        </div>
+        <div class="d-flex gap-3 flex-wrap">
+            <div class="stat-box">
+                <div class="sv"><?= number_format($myRecords) ?></div>
+                <div class="sl">Records Added</div>
+            </div>
+            <div class="stat-box">
+                <div class="sv"><?= number_format($myConfirmed) ?></div>
+                <div class="sl">Payments Confirmed</div>
+            </div>
+            <div class="stat-box">
+                <div class="sv"><?= number_format($myPending) ?></div>
+                <div class="sl">Pending Approval</div>
+            </div>
+        </div>
     </div>
 </div>
 
-<?php if ($error): ?>
-<div class="alert alert-danger alert-dismissible fade show">
-    <i class="fas fa-exclamation-circle me-2"></i><?php echo $error; ?>
+<?php if (!empty($success)): ?>
+<div class="alert alert-success alert-dismissible fade show mb-3" style="border-radius:10px;">
+    <i class="bi bi-check-circle-fill me-2"></i><?= htmlspecialchars($success) ?>
     <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
 </div>
 <?php endif; ?>
-<?php if ($success): ?>
-<div class="alert alert-success alert-dismissible fade show">
-    <i class="fas fa-check-circle me-2"></i><?php echo $success; ?>
+<?php if (!empty($errors)): ?>
+<div class="alert alert-danger alert-dismissible fade show mb-3" style="border-radius:10px;">
+    <i class="bi bi-exclamation-triangle-fill me-2"></i>
+    <ul class="mb-0 mt-1">
+        <?php foreach ($errors as $e): ?><li><?= htmlspecialchars($e) ?></li><?php endforeach; ?>
+    </ul>
     <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
 </div>
 <?php endif; ?>
 
 <div class="row g-4">
-    <!-- Profile Card -->
-    <div class="col-lg-4">
-        <div class="card text-center">
-            <div class="card-body py-4">
-                <div style="width:90px;height:90px;background:#1e3a5f;border-radius:50%;
-                            display:flex;align-items:center;justify-content:center;
-                            font-size:36px;font-weight:700;color:#fff;margin:0 auto 16px;">
-                    <?php echo $initial; ?>
-                </div>
-                <h5 class="mb-1"><?php echo htmlspecialchars($staffUser['name'] ?? $staffUser['email']); ?></h5>
-                <p class="text-muted small mb-2"><?php echo htmlspecialchars($staffUser['email']); ?></p>
-                <span class="badge bg-primary rounded-pill px-3 py-2 mb-3">
-                    <i class="fas fa-shield-alt me-1"></i>Staff Member
-                </span>
-                <div class="row g-2 mt-2">
-                    <div class="col-6">
-                        <div class="border rounded p-2">
-                            <div class="h5 mb-0 fw-bold text-primary"><?php echo $recordCount; ?></div>
-                            <div class="small text-muted">Records Added</div>
-                        </div>
-                    </div>
-                    <div class="col-6">
-                        <div class="border rounded p-2">
-                            <div class="h5 mb-0 fw-bold text-success"><?php echo $paymentCount; ?></div>
-                            <div class="small text-muted">Payments Added</div>
-                        </div>
-                    </div>
-                </div>
-                <div class="mt-3 text-start small">
-                    <div class="text-muted mb-1"><i class="fas fa-calendar me-2"></i>Member since: <strong><?php echo date('M Y', strtotime($staffUser['created_at'] ?? 'now')); ?></strong></div>
-                    <div class="text-muted"><i class="fas fa-circle me-2 <?php echo $staffUser['status'] === 'active' ? 'text-success' : 'text-danger'; ?>"></i>
-                        Status: <strong><?php echo ucfirst($staffUser['status'] ?? 'active'); ?></strong></div>
-                </div>
+
+    <!-- Left Nav -->
+    <div class="col-lg-3">
+        <div class="card profile-card">
+            <div class="card-body p-3">
+                <nav class="nav flex-column gap-1 profile-nav">
+                    <a class="nav-link d-flex align-items-center gap-2 <?= $tab==='profile'?'active':'' ?>"
+                       href="?tab=profile">
+                        <i class="bi bi-person-circle"></i> Profile Info
+                    </a>
+                    <a class="nav-link d-flex align-items-center gap-2 <?= $tab==='password'?'active':'' ?>"
+                       href="?tab=password">
+                        <i class="bi bi-shield-lock"></i> Change Password
+                    </a>
+                    <hr class="my-2">
+                    <a class="nav-link d-flex align-items-center gap-2 text-danger"
+                       href="../auth/logout.php"
+                       onclick="return confirm('Are you sure you want to logout?')">
+                        <i class="bi bi-box-arrow-right"></i> Logout
+                    </a>
+                </nav>
             </div>
         </div>
 
-        <div class="card mt-3">
-            <div class="card-header"><div class="card-title"><i class="fas fa-info-circle me-2"></i>Account Info</div></div>
-            <div class="card-body small">
-                <div class="mb-2"><strong>Role:</strong> <span class="badge bg-primary">Staff</span></div>
-                <div class="mb-2"><strong>User ID:</strong> #<?php echo $userId; ?></div>
-                <div class="mb-2"><strong>Contact:</strong> <?php echo htmlspecialchars($staffUser['phone'] ?? '—'); ?></div>
-                <div class="alert alert-warning mb-0 mt-3 small">
-                    <i class="fas fa-lock me-1"></i>Staff cannot access system settings, approve records, or delete data.
-                </div>
+        <!-- Security Note -->
+        <div class="card profile-card mt-3">
+            <div class="card-body text-center py-4">
+                <i class="bi bi-shield-check fs-2 text-success d-block mb-2"></i>
+                <h6 class="mb-1">Account Security</h6>
+                <small class="text-muted">Your account uses strong password hashing. Change your password regularly for best security.</small>
             </div>
         </div>
     </div>
 
-    <!-- Edit Forms -->
-    <div class="col-lg-8">
-        <!-- Update Profile -->
-        <div class="card mb-4">
-            <div class="card-header"><div class="card-title"><i class="fas fa-edit me-2"></i>Update Profile Information</div></div>
-            <div class="card-body">
-                <form method="POST" action="">
-                    <input type="hidden" name="action" value="update_profile">
+    <!-- Right Panel -->
+    <div class="col-lg-9">
+
+        <?php if ($tab === 'profile'): ?>
+        <div class="card profile-card">
+            <div class="card-header py-3 px-4" style="background:#f8fafc;border-radius:14px 14px 0 0;">
+                <h6 class="mb-0 fw-bold"><i class="bi bi-person-fill me-2 text-success"></i>Profile Information</h6>
+            </div>
+            <div class="card-body p-4">
+                <form method="POST">
                     <div class="row g-3">
                         <div class="col-md-6">
-                            <label class="form-label">Full Name <span class="text-danger">*</span></label>
-                            <input type="text" name="name" class="form-control" required
-                                   value="<?php echo htmlspecialchars($staffUser['name'] ?? ''); ?>"
-                                   placeholder="Your full name">
+                            <label class="form-label fw-bold">Full Name <span class="text-danger">*</span></label>
+                            <input type="text" class="form-control" name="name"
+                                   value="<?= htmlspecialchars($_POST['name'] ?? $name) ?>"
+                                   placeholder="Your full name" required>
                         </div>
                         <div class="col-md-6">
-                            <label class="form-label">Email Address <span class="text-danger">*</span></label>
-                            <input type="email" name="email" class="form-control" required
-                                   value="<?php echo htmlspecialchars($staffUser['email']); ?>"
-                                   placeholder="your@email.com">
+                            <label class="form-label fw-bold">Email Address <span class="text-danger">*</span></label>
+                            <input type="email" class="form-control" name="email"
+                                   value="<?= htmlspecialchars($_POST['email'] ?? $email) ?>"
+                                   placeholder="your@email.com" required>
                         </div>
                         <div class="col-md-6">
-                            <label class="form-label">Contact / Phone</label>
-                            <input type="text" name="phone" class="form-control"
-                                   value="<?php echo htmlspecialchars($staffUser['phone'] ?? ''); ?>"
-                                   placeholder="09XX-XXX-XXXX">
+                            <label class="form-label fw-bold">Role</label>
+                            <input type="text" class="form-control bg-light" value="<?= ucfirst(htmlspecialchars($role)) ?>" readonly>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label fw-bold">Account Status</label>
+                            <input type="text" class="form-control bg-light"
+                                   value="<?= ucfirst(htmlspecialchars($status)) ?>" readonly>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label fw-bold">Member Since</label>
+                            <input type="text" class="form-control bg-light"
+                                   value="<?= $created ? date('F j, Y', strtotime($created)) : '—' ?>" readonly>
                         </div>
                     </div>
-                    <div class="mt-3">
-                        <button type="submit" class="btn btn-primary">
-                            <i class="fas fa-save me-2"></i>Save Changes
+                    <div class="d-flex gap-2 mt-4">
+                        <button type="submit" name="update_profile" class="btn btn-success fw-bold px-4">
+                            <i class="bi bi-save me-1"></i>Save Changes
                         </button>
+                        <a href="dashboard.php" class="btn btn-outline-secondary">Cancel</a>
                     </div>
                 </form>
             </div>
         </div>
 
-        <!-- Change Password -->
-        <div class="card">
-            <div class="card-header"><div class="card-title"><i class="fas fa-lock me-2"></i>Change Password</div></div>
-            <div class="card-body">
-                <form method="POST" action="" id="passwordForm">
-                    <input type="hidden" name="action" value="change_password">
+        <?php elseif ($tab === 'password'): ?>
+        <div class="card profile-card">
+            <div class="card-header py-3 px-4" style="background:#f8fafc;border-radius:14px 14px 0 0;">
+                <h6 class="mb-0 fw-bold"><i class="bi bi-shield-lock me-2 text-success"></i>Change Password</h6>
+            </div>
+            <div class="card-body p-4">
+                <form method="POST">
                     <div class="row g-3">
                         <div class="col-md-12">
-                            <label class="form-label">Current Password <span class="text-danger">*</span></label>
-                            <div class="input-group">
-                                <input type="password" name="current_password" id="curPw" class="form-control" required placeholder="Enter current password">
-                                <button type="button" class="btn btn-outline-secondary" onclick="togglePw('curPw', this)"><i class="fas fa-eye"></i></button>
-                            </div>
+                            <label class="form-label fw-bold">Current Password <span class="text-danger">*</span></label>
+                            <input type="password" class="form-control" name="current_password" required
+                                   placeholder="Enter your current password">
                         </div>
                         <div class="col-md-6">
-                            <label class="form-label">New Password <span class="text-danger">*</span></label>
-                            <div class="input-group">
-                                <input type="password" name="new_password" id="newPw" class="form-control" required
-                                       placeholder="Min. 8 characters" oninput="checkStrength(this.value)">
-                                <button type="button" class="btn btn-outline-secondary" onclick="togglePw('newPw', this)"><i class="fas fa-eye"></i></button>
-                            </div>
-                            <div class="progress mt-2" style="height:4px;display:none;" id="strengthBar">
-                                <div class="progress-bar" id="strengthFill" style="width:0%;transition:width .3s;"></div>
-                            </div>
-                            <div class="form-text" id="strengthLabel"></div>
+                            <label class="form-label fw-bold">New Password <span class="text-danger">*</span></label>
+                            <input type="password" class="form-control" name="new_password"
+                                   minlength="6" required placeholder="Min. 6 characters">
                         </div>
                         <div class="col-md-6">
-                            <label class="form-label">Confirm New Password <span class="text-danger">*</span></label>
-                            <div class="input-group">
-                                <input type="password" name="confirm_password" id="confPw" class="form-control" required placeholder="Re-enter new password">
-                                <button type="button" class="btn btn-outline-secondary" onclick="togglePw('confPw', this)"><i class="fas fa-eye"></i></button>
-                            </div>
+                            <label class="form-label fw-bold">Confirm New Password <span class="text-danger">*</span></label>
+                            <input type="password" class="form-control" name="confirm_password"
+                                   minlength="6" required placeholder="Repeat new password">
                         </div>
                     </div>
-                    <div class="mt-3">
-                        <button type="submit" class="btn btn-warning">
-                            <i class="fas fa-key me-2"></i>Change Password
+                    <div class="alert alert-info mt-3 p-2 px-3" style="font-size:.82rem;border-radius:8px;">
+                        <i class="bi bi-info-circle me-1"></i>
+                        Password must be at least 6 characters. After a successful change, please log in again.
+                    </div>
+                    <div class="d-flex gap-2 mt-3">
+                        <button type="submit" name="change_password" class="btn btn-success fw-bold px-4">
+                            <i class="bi bi-key me-1"></i>Change Password
                         </button>
+                        <a href="?tab=profile" class="btn btn-outline-secondary">Cancel</a>
                     </div>
                 </form>
             </div>
         </div>
+        <?php endif; ?>
+
     </div>
 </div>
 
-<script>
-function togglePw(id, btn) {
-    const el = document.getElementById(id);
-    const icon = btn.querySelector('i');
-    if (el.type === 'password') { el.type = 'text'; icon.className = 'fas fa-eye-slash'; }
-    else                        { el.type = 'password'; icon.className = 'fas fa-eye'; }
-}
-function checkStrength(pw) {
-    const bar  = document.getElementById('strengthBar');
-    const fill = document.getElementById('strengthFill');
-    const lbl  = document.getElementById('strengthLabel');
-    bar.style.display = pw.length ? 'flex' : 'none';
-    let score = 0;
-    if (pw.length >= 8) score++;
-    if (/[A-Z]/.test(pw)) score++;
-    if (/[0-9]/.test(pw)) score++;
-    if (/[^A-Za-z0-9]/.test(pw)) score++;
-    const colors = ['#EF4444','#F59E0B','#3B82F6','#22C55E'];
-    const labels = ['Weak','Fair','Good','Strong'];
-    fill.style.width  = (score * 25) + '%';
-    fill.style.background = colors[score-1] || '#EF4444';
-    lbl.textContent   = pw.length ? labels[score-1] || 'Weak' : '';
-    lbl.style.color   = colors[score-1] || '#EF4444';
-}
-</script>
+</div>
 
-<?php include_once __DIR__ . '/templates/footer.php'; ?>
+<?php include __DIR__ . '/../templates/footer.php'; ?>

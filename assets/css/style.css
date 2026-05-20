@@ -114,6 +114,13 @@ body {
     letter-spacing: -0.3px;
 }
 
+.navbar-logo {
+    height: 40px;
+    width: auto;
+    border-radius: 4px;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+}
+
 .navbar-brand i {
     color: var(--gold-start);
     font-size: 1rem;
@@ -289,18 +296,20 @@ body {
     flex: 1;
     padding-top: 80px;
     display: flex;
-    align-items: center;
+    flex-direction: column;
+    min-height: calc(100vh - 80px);
     position: relative;
     z-index: 1;
 }
 
 .split-screen {
+    flex: 1;
     display: flex;
     width: 100%;
     max-width: 1400px;
     margin: 0 auto;
-    padding: 2rem;
-    gap: 4rem;
+    padding: 1rem;
+    gap: 2rem;
     align-items: center;
 }
 
@@ -326,10 +335,10 @@ body {
 }
 
 .hero-title {
-    font-size: 3.75rem;
+    font-size: 2.5rem;
     font-weight: 800;
     color: #ffffff;
-    margin: 0 0 1.25rem 0;
+    margin: 0 0 1rem 0;
     line-height: 1.1;
     letter-spacing: -1px;
     max-width: 600px;
@@ -340,7 +349,7 @@ body {
     font-size: 1.125rem;
     color: #e2e8f0;
     line-height: 1.6;
-    margin-bottom: 2rem;
+    margin-bottom: 1.5rem;
     font-weight: 400;
 }
 
@@ -404,7 +413,7 @@ body {
 .features-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 25px;
+    gap: 15px;
     max-width: 600px;
     animation: slideInRight 0.8s ease-out;
 }
@@ -427,7 +436,7 @@ body {
     -webkit-backdrop-filter: blur(10px);
     border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: 14px;
-    padding: 2rem;
+    padding: 1.25rem;
     transition: all 0.3s ease-in-out;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
     position: relative;
@@ -567,6 +576,8 @@ body {
 ========================================= */
 .footer {
     background-color: #0b0f2a;
+
+
     color: #cbd5e1;
     text-align: center;
     padding: 1.5rem;

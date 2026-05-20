@@ -5,7 +5,7 @@
             </main>
             
             <!-- Footer -->
-            <footer class="dashboard-footer">
+            <footer class="app-footer dashboard-footer">
                 <div class="container-fluid px-4">
                     <div class="row align-items-center">
                         <div class="col-md-6 text-center text-md-start">
@@ -481,11 +481,40 @@
                     });
                 });
             });
-            
-            // Handle confirm-save class
+
+            // ============================================================
+            // FIX: .confirm-save handler — now properly submits the form
+            // after the user confirms in SweetAlert2.
+            // Previously it called confirmSave(e) and ignored the result.
+            // ============================================================
             document.querySelectorAll('.confirm-save').forEach(function(element) {
                 element.addEventListener('click', function(e) {
-                    confirmSave(e);
+                    e.preventDefault(); // prevent immediate submit
+
+                    const btn = this;
+
+                    // Run HTML5 validation if button is inside a form
+                    const form = btn.closest('form') || btn.form || null;
+                    if (form && !form.checkValidity()) {
+                        form.classList.add('was-validated');
+                        const firstInvalid = form.querySelector(':invalid');
+                        if (firstInvalid) {
+                            firstInvalid.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            firstInvalid.focus();
+                        }
+                        return;
+                    }
+
+                    // Show SweetAlert2 then submit on confirm
+                    confirmSave(e).then(function(confirmed) {
+                        if (confirmed) {
+                            if (form) {
+                                form.submit();
+                            } else if (btn.tagName === 'A') {
+                                window.location.href = btn.href;
+                            }
+                        }
+                    });
                 });
             });
             

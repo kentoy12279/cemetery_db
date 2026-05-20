@@ -5,15 +5,6 @@
  */
 
 // Auto-update overdue payments on page load
-function autoUpdateOverduePayments() {
-    global $db;
-    $db->query("UPDATE payments 
-                SET payment_status = 'overdue' 
-                WHERE due_date < CURDATE() 
-                AND payment_status NOT IN ('confirmed', 'cancelled')");
-    $db->execute();
-    return $db->rowCount() > 0;
-}
 
 // Get payments categorized by status for reminders page
 function getCategorizedPayments() {

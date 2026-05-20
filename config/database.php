@@ -13,10 +13,18 @@ define('DB_NAME', 'cemetery_db');
 // Timezone
 date_default_timezone_set('Asia/Manila');
 
-// Start session
+// Start session with proper configuration
 if (session_status() === PHP_SESSION_NONE) {
+    // Prevent session fixation attacks
+    ini_set('session.use_strict_mode', 1);
+    ini_set('session.use_only_cookies', 1);
+    ini_set('session.cookie_httponly', 1);
+    ini_set('session.cookie_secure', 0); // Change to 1 if using HTTPS
+    ini_set('session.cookie_samesite', 'Lax');
+    
     session_start();
 }
+
 
 /**
  * Database Connection Class
@@ -30,6 +38,7 @@ class Database {
     private $dbh;
     private $error;
     private $stmt;
+    private $executed = false;  // Track if query was executed
     
     public function __construct() {
         // Set DSN
@@ -57,6 +66,7 @@ class Database {
      */
     public function query($sql) {
         $this->stmt = $this->dbh->prepare($sql);
+        $this->executed = false;  // Reset executed flag
     }
     
     /**
@@ -84,17 +94,31 @@ class Database {
     /**
      * Execute statement
      */
-    public function execute($debug = false) {
+public function execute($debug = false) {
         if (!($this->stmt instanceof PDOStatement)) {
             error_log('ERROR: No statement prepared before execute()');
             return false;
         }
+        
         $result = $this->stmt->execute();
-        if (!$result && $debug) {
-            error_log('PDO Execute DEBUG: SQL=' . $this->stmt->queryString);
-            error_log('PDO Error: ' . print_r($this->getLastError(), true));
-            error_log('Stmt Debug: ' . print_r($this->debugDumpParams(), true));
+        $this->executed = true;
+        
+        if (!$result) {
+            // Always log on failure for debugging
+            error_log('PDO Execute ERROR - SQL: ' . $this->stmt->queryString);
+            error_log('PDO Error: ' . print_r($this->stmt->errorInfo(), true));
+            error_log('Stmt Params Debug: ' . print_r($this->debugDumpParams(), true));
+            if ($debug) {
+                error_log('Full stmt debug dump:');
+                ob_start();
+                $this->stmt->debugDumpParams();
+                error_log(ob_get_clean());
+            }
+        } elseif ($debug) {
+            // Optional detailed logging when debug=true
+            error_log('PDO Execute SUCCESS - SQL: ' . $this->stmt->queryString);
         }
+        
         return $result;
     }
     
@@ -106,7 +130,9 @@ class Database {
             return $this->stmt->errorInfo();
         }
         return ["00000", null, "No statement prepared"];
+
     }
+    
     
     /**
      * Get last error message as string
@@ -121,17 +147,25 @@ class Database {
     
     /**
      * Get result set as array
+     * FIXED: Don't execute again if already executed
      */
     public function resultSet() {
-        $this->execute();
+        if (!$this->executed) {
+            $this->execute();
+        }
         return $this->stmt->fetchAll();
     }
+
+    
     
     /**
      * Get single row
+     * FIXED: Don't execute again if already executed
      */
-public function single() {
-        $this->execute();
+    public function single() {
+        if (!$this->executed) {
+            $this->execute();
+        }
         return $this->stmt->fetch();
     }
     
@@ -191,5 +225,12 @@ public function single() {
     }
 }
 
+
 // Initialize database connection
 $db = new Database();
+$db->query("SELECT * FROM cemetery_records ORDER BY created_at DESC");
+
+
+$records = $db->resultSet();
+
+?>

@@ -1,523 +1,740 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta http-equiv="X-UA-Compatible" content="IE=edge">
-  <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-  <title>Add New Record – Cemetery Records Management System</title>
+<?php
+/**
+ * STAFF — Add New Cemetery Record
+ *
+ * RULES:
+ *  - Same UI/UX as admin add_record.php
+ *  - Inserts directly into cemetery_records (staff_records view) and payments (staff payments_history)
+ *  - No pending state — records are immediately visible in staff tables
+ *  - Payment status: Confirmed (same as admin)
+ *  - created_by is set to current staff user ID
+ */
 
-  <link href="https://cdnjs.cloudflare.com/ajax/libs/startbootstrap-sb-admin-2/4.1.4/css/sb-admin-2.min.css" rel="stylesheet">
-  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css" rel="stylesheet">
-  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@300;400;600;700;800&display=swap" rel="stylesheet">
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/constants.php';
+require_once __DIR__ . '/../config/functions.php';
 
-  <style>
-    body { font-family: 'Nunito', sans-serif; }
+requireStaff(); // or requireLogin() depending on your auth setup
 
-    /* ── Sidebar ── */
-    .sidebar { background: linear-gradient(180deg,#1a2340 0%,#141c34 100%) !important; }
-    .sidebar .nav-item .nav-link { color:#9baacf !important; padding:.72rem 1rem; border-radius:6px; margin:2px 8px; transition:all .2s; }
-    .sidebar .nav-item .nav-link:hover { color:#fff !important; background:rgba(37,99,235,.3) !important; }
-    .sidebar .nav-item.active .nav-link { color:#fff !important; background:rgba(37,99,235,.45) !important; font-weight:700; }
-    .sidebar .nav-item .nav-link i { color:#7d94c4; }
-    .sidebar .nav-item.active .nav-link i, .sidebar .nav-item .nav-link:hover i { color:#93c5fd; }
-    .sidebar-brand { background:#111829 !important; padding:1rem 1.25rem !important; }
-    .sidebar-brand .sidebar-brand-icon i { color:#60a5fa !important; font-size:1.4rem; }
-    .sidebar-brand .sidebar-brand-text { font-size:.88rem; font-weight:800; color:#fff; line-height:1.2; }
-    .sidebar-brand .sidebar-brand-text .sub { display:block; font-size:.68rem; font-weight:400; color:#9baacf; }
-    .sidebar-divider { border-top:1px solid #2a3555 !important; margin:.4rem 1rem !important; }
-    .sidebar-heading { color:#4b6097 !important; font-size:.62rem !important; font-weight:800 !important; letter-spacing:.13em !important; padding:.45rem 1.5rem .2rem !important; }
+$pageTitle       = 'Add New Cemetery Record';
+$pageDescription = 'Staff portal — LGU-compliant dynamic form | Auto Control # | Secure validation';
 
-    /* ── Topbar ── */
-    .topbar { height:60px !important; background:#fff !important; box-shadow:0 2px 8px rgba(0,0,0,.06) !important; }
-    .topbar-divider { width:0; border-right:1px solid #e3e6f0; height:2rem; margin:auto .75rem; }
-    .date-badge { font-size:.77rem; font-weight:600; color:#4b5563; background:#f1f5f9; border-radius:20px; padding:.28rem .85rem; display:flex; align-items:center; gap:.4rem; }
+$error   = '';
+$success = '';
 
-    /* ── Content ── */
-    #content-wrapper { background:#f0f2f8 !important; }
-    .container-fluid { padding:1.4rem !important; }
-    .card { border:none !important; border-radius:12px !important; box-shadow:0 2px 12px rgba(26,35,64,.07) !important; }
-    .card-header { background:#fff !important; border-bottom:1px solid #f1f5f9 !important; padding:.9rem 1.2rem !important; border-radius:12px 12px 0 0 !important; }
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    global $db;
 
-    /* ── Form sections ── */
-    .form-section { background:#f8fafc; border-radius:10px; padding:1.3rem 1.4rem; margin-bottom:1.2rem; border-left:4px solid #2563eb; }
-    .form-section.green { border-left-color:#16a34a; }
-    .form-section.purple { border-left-color:#7c3aed; }
-    .form-section.orange { border-left-color:#ea580c; }
-    .form-section-title { font-size:.82rem; font-weight:800; text-transform:uppercase; letter-spacing:.07em; color:#1a2340; display:flex; align-items:center; gap:.5rem; margin-bottom:1rem; padding-bottom:.65rem; border-bottom:1px solid #e2e8f0; }
-    .form-section-title i { font-size:.9rem; }
-    .form-section.blue .form-section-title i { color:#2563eb; }
-    .form-section.green .form-section-title i { color:#16a34a; }
-    .form-section.purple .form-section-title i { color:#7c3aed; }
-    .form-section.orange .form-section-title i { color:#ea580c; }
+    // ── SANITIZE INPUTS ────────────────────────────────────────────────────
+    $deceased_name      = sanitize($_POST['deceased_name']      ?? '');
+    $address            = sanitize($_POST['address']            ?? '');
+    $date_of_death      = sanitize($_POST['date_of_death']      ?? '');
+    $burial_date        = sanitize($_POST['burial_date']        ?? '');
+    $grave_type         = sanitize($_POST['grave_type']         ?? '');
+    $block              = sanitize($_POST['block']              ?? '');
+    $lot                = sanitize($_POST['lot']                ?? '');
+    $layer              = (int)($_POST['layer']                 ?? 1);
+    $payer_name         = sanitize($_POST['payer_name']         ?? '');
+    $payer_contact      = sanitize($_POST['payer_contact']      ?? '');
+    $email              = sanitize($_POST['email']              ?? '');
+    $original_amount    = floatval($_POST['total_due']          ?? 0);
+    $coverage_year_from = (int)($_POST['coverage_year_from']    ?? date('Y'));
+    $coverage_year_to   = (int)($_POST['coverage_year_to']      ?? (date('Y') + 4));
 
-    /* ── Labels & inputs ── */
-    .form-label { font-size:.8rem; font-weight:700; color:#374151; margin-bottom:.3rem; }
-    .form-control, .form-select { font-size:.83rem; border-radius:8px !important; border:1.5px solid #e2e8f0; padding:.55rem .9rem; transition:border-color .2s,box-shadow .2s; }
-    .form-control:focus, .form-select:focus { border-color:#2563eb; box-shadow:0 0 0 3px rgba(37,99,235,.12) !important; }
-    .form-control[readonly] { background:#f1f5f9; color:#64748b; }
-    .input-group-text { background:#f8fafc; border:1.5px solid #e2e8f0; border-right:none; border-radius:8px 0 0 8px !important; font-size:.83rem; font-weight:700; color:#374151; }
-    .input-group .form-control { border-left:none; border-radius:0 8px 8px 0 !important; }
-    .required-star { color:#dc2626; margin-left:2px; }
-    .form-hint { font-size:.71rem; color:#64748b; margin-top:.25rem; }
+    // Build coverage year range string e.g. "2020-2025"
+    $coverage_year_range = $coverage_year_from . '-' . $coverage_year_to;
 
-    /* ── OR number validation states ── */
-    .form-control.is-valid { border-color:#16a34a !important; }
-    .form-control.is-invalid { border-color:#dc2626 !important; }
-    .valid-feedback { font-size:.71rem; color:#16a34a; margin-top:.2rem; display:block; }
-    .invalid-feedback { font-size:.71rem; color:#dc2626; margin-top:.2rem; display:block; }
+    $total_due = $original_amount;
 
-    /* ── Payment summary preview ── */
-    .payment-preview { border-radius:10px; padding:1.1rem 1.3rem; margin-top:1rem; display:none; border:1.5px solid #e2e8f0; transition:border-color .3s, background .3s; }
-    .payment-preview.paid    { border-color:#16a34a; background:#f0fdf4; }
-    .payment-preview.partial { border-color:#ca8a04; background:#fffbeb; }
-    .payment-preview.unpaid  { border-color:#dc2626; background:#fff5f5; }
-    .preview-title { font-size:.77rem; font-weight:800; text-transform:uppercase; letter-spacing:.07em; margin-bottom:.7rem; display:flex; align-items:center; gap:.4rem; }
-    .preview-title.paid    { color:#15803d; }
-    .preview-title.partial { color:#92400e; }
-    .preview-title.unpaid  { color:#b91c1c; }
-    .preview-row { display:flex; justify-content:space-between; padding:.25rem 0; font-size:.8rem; border-bottom:1px solid rgba(0,0,0,.05); }
-    .preview-row:last-child { border-bottom:none; }
-    .preview-label { color:#64748b; font-weight:600; }
-    .preview-value { font-weight:700; color:#1e293b; }
+    // Auto particulars from grave_type + coverage range
+    $particulars = 'New ' . ucfirst($grave_type ?: 'Niche') . ' (' . $coverage_year_range . ')';
 
-    /* ── Staff notice ── */
-    .staff-notice { background:linear-gradient(135deg,#dbeafe 0%,#eff6ff 100%); border:1px solid #93c5fd; border-radius:10px; padding:.7rem 1rem; font-size:.79rem; color:#1e40af; font-weight:600; display:flex; align-items:center; gap:.6rem; margin-bottom:1.2rem; }
+    // ── VALIDATION ─────────────────────────────────────────────────────────
+    $validationErrors = [];
 
-    /* ── Page header ── */
-    .page-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:1.2rem; }
-    .page-header-title { font-size:1.1rem; font-weight:800; color:#1a2340; margin:0; }
-    .page-header-sub { font-size:.78rem; color:#64748b; margin:0; }
+    if (empty($deceased_name))
+        $validationErrors[] = 'Deceased name is required.';
 
-    /* ── Buttons ── */
-    .btn { font-size:.83rem; font-weight:700; border-radius:8px; padding:.5rem 1.2rem; }
-    .btn-primary { background:#2563eb; border-color:#2563eb; }
-    .btn-primary:hover { background:#1d4ed8; border-color:#1d4ed8; }
-    .btn-success { background:#16a34a; border-color:#16a34a; }
-    .btn-success:hover { background:#15803d; border-color:#15803d; }
-    .btn-secondary { background:#e2e8f0; border-color:#e2e8f0; color:#374151; }
-    .btn-secondary:hover { background:#cbd5e1; color:#1e293b; border-color:#cbd5e1; }
+    if (empty($address))
+        $validationErrors[] = 'Address is required.';
 
-    /* ── OR spinner ── */
-    .or-spinner { display:none; width:16px; height:16px; border:2px solid #e2e8f0; border-top-color:#2563eb; border-radius:50%; animation:spin .6s linear infinite; margin-left:.5rem; }
-    @keyframes spin { to { transform:rotate(360deg); } }
-    .or-checking { display:flex; align-items:center; font-size:.71rem; color:#64748b; margin-top:.2rem; }
+    if (empty($date_of_death))
+        $validationErrors[] = 'Date of death is required.';
+    elseif (!DateTime::createFromFormat('Y-m-d', $date_of_death) || $date_of_death > date('Y-m-d'))
+        $validationErrors[] = 'Date of death must be valid and not in the future.';
 
-    /* ── Alert ── */
-    .alert { border-radius:10px; font-size:.82rem; border:none; }
-    .alert-danger { background:#fff5f5; color:#b91c1c; border-left:4px solid #dc2626; }
-    .alert-success { background:#f0fdf4; color:#15803d; border-left:4px solid #16a34a; }
-    .alert-info { background:#eff6ff; color:#1e40af; border-left:4px solid #2563eb; }
-  </style>
-</head>
+    if (!in_array($grave_type, ['Floor', 'Layer', 'Niche']))
+        $validationErrors[] = 'Grave type must be Floor, Layer, or Niche.';
 
-<body id="page-top">
-<div id="wrapper">
+    if (empty($block))
+        $validationErrors[] = 'Block is required.';
 
-  <!-- ══════ SIDEBAR ══════ -->
-  <ul class="navbar-nav sidebar sidebar-dark accordion" id="accordionSidebar">
-    <a class="sidebar-brand d-flex align-items-center justify-content-center" href="dashboard.php">
-      <div class="sidebar-brand-icon"><i class="fas fa-cross"></i></div>
-      <div class="sidebar-brand-text mx-2">Cemetery System<span class="sub">Bayan ng Oton</span></div>
-    </a>
-    <hr class="sidebar-divider my-0">
-    <li class="nav-item"><a class="nav-link" href="dashboard.php"><i class="fas fa-fw fa-tachometer-alt"></i><span>Dashboard</span></a></li>
-    <hr class="sidebar-divider">
-    <div class="sidebar-heading">Records</div>
-    <li class="nav-item active"><a class="nav-link" href="view_records.php"><i class="fas fa-fw fa-folder-open"></i><span>View Records</span></a></li>
-    <li class="nav-item active"><a class="nav-link" href="add_record.php"><i class="fas fa-fw fa-plus-circle"></i><span>Add New Record</span></a></li>
-    <hr class="sidebar-divider">
-    <div class="sidebar-heading">Payments</div>
-    <li class="nav-item"><a class="nav-link" href="add_payment.php"><i class="fas fa-fw fa-plus-square"></i><span>Add Payment</span></a></li>
-    <li class="nav-item"><a class="nav-link" href="payments_history.php"><i class="fas fa-fw fa-history"></i><span>Payment History</span></a></li>
-    <hr class="sidebar-divider">
-    <div class="sidebar-heading">Tools</div>
-    <li class="nav-item"><a class="nav-link" href="staff_reports.php"><i class="fas fa-fw fa-chart-bar"></i><span>Reports</span></a></li>
-    <li class="nav-item"><a class="nav-link" href="staff_reminders.php"><i class="fas fa-fw fa-bell"></i><span>Reminders</span></a></li>
-    <hr class="sidebar-divider">
-    <div class="sidebar-heading">Account</div>
-    <li class="nav-item"><a class="nav-link" href="profile.php"><i class="fas fa-fw fa-user"></i><span>Profile</span></a></li>
-    <li class="nav-item"><a class="nav-link" href="logout.php"><i class="fas fa-fw fa-sign-out-alt"></i><span>Logout</span></a></li>
-    <hr class="sidebar-divider d-none d-md-block">
-  </ul>
+    if (empty($lot))
+        $validationErrors[] = 'Lot is required.';
 
-  <!-- Content Wrapper -->
-  <div id="content-wrapper" class="d-flex flex-column">
-    <div id="content">
+    if ($layer < 1 || $layer > 50)
+        $validationErrors[] = 'Layer must be between 1 and 50.';
 
-      <!-- ══════ TOPBAR ══════ -->
-      <nav class="navbar navbar-expand topbar mb-0 static-top" style="background:#fff;height:60px;box-shadow:0 2px 8px rgba(0,0,0,.06);">
-        <div class="container-fluid px-4">
-          <button id="sidebarToggleTop" class="btn btn-link d-md-none rounded-circle mr-3"><i class="fa fa-bars" style="color:#6b7280;"></i></button>
-          <span style="font-size:.88rem;font-weight:800;color:#1a2340;">Cemetery Records Management System</span>
-          <ul class="navbar-nav ml-auto align-items-center">
-            <li class="nav-item d-none d-sm-flex align-items-center mr-2">
-              <span class="date-badge"><i class="fas fa-calendar-alt"></i><span id="currentDate"></span></span>
-            </li>
-            <div class="topbar-divider d-none d-sm-block"></div>
-            <li class="nav-item dropdown no-arrow">
-              <a class="nav-link dropdown-toggle d-flex align-items-center" href="#" role="button" data-toggle="dropdown" style="color:#374151;">
-                <span class="mr-2 d-none d-lg-inline" style="font-size:.82rem;font-weight:700;">Staff Member</span>
-                <span class="badge mr-2" style="background:#2563eb;color:#fff;font-size:.65rem;padding:.28em .6em;border-radius:6px;">Staff</span>
-                <div style="width:34px;height:34px;border-radius:50%;background:#eff6ff;display:flex;align-items:center;justify-content:center;"><i class="fas fa-user-circle" style="color:#2563eb;font-size:1.25rem;"></i></div>
-              </a>
-              <div class="dropdown-menu dropdown-menu-right shadow" style="border-radius:10px;border:none;box-shadow:0 8px 30px rgba(0,0,0,.12)!important;min-width:200px;">
-                <div style="padding:.7rem 1rem 0;font-size:.7rem;color:#64748b;font-weight:600;">Logged in as:</div>
-                <div style="padding:0 1rem .5rem;font-size:.8rem;font-weight:700;color:#1e293b;">staff@lgu.gov.ph</div>
-                <div class="dropdown-divider"></div>
-                <a class="dropdown-item" href="profile.php" style="font-size:.81rem;"><i class="fas fa-user fa-fw mr-2 text-primary"></i>Profile</a>
-                <div class="dropdown-divider"></div>
-                <a class="dropdown-item" href="logout.php" style="font-size:.81rem;color:#dc2626;"><i class="fas fa-sign-out-alt fa-fw mr-2"></i>Logout</a>
-              </div>
-            </li>
-          </ul>
+    if ($original_amount <= 0)
+        $validationErrors[] = 'Amount (Total Due) must be greater than 0.';
+
+    if ($coverage_year_from > $coverage_year_to)
+        $validationErrors[] = 'Coverage year "From" must not be later than "To".';
+
+    // ── UNIQUE LOCATION ────────────────────────────────────────────────────
+    if (empty($validationErrors)) {
+        $db->query("SELECT id FROM cemetery_records WHERE block = :block AND lot = :lot AND layer = :layer");
+        $db->bind(':block', $block);
+        $db->bind(':lot',   $lot);
+        $db->bind(':layer', $layer);
+        $db->execute();
+        if ($db->single()) {
+            $validationErrors[] = "Location (Block {$block}, Lot {$lot}, Layer {$layer}) already exists.";
+        }
+    }
+
+    // ── PROCESS IF VALID ───────────────────────────────────────────────────
+    if (empty($validationErrors)) {
+        try {
+            $db->beginTransaction();
+
+            // Get current staff user ID
+            $staff_user_id = getCurrentUserId() ?: 1;
+
+            $record_code = function_exists('generateRecordCode')
+                ? generateRecordCode()
+                : ('CEM-' . date('Y') . '-' . str_pad(rand(1, 9999), 4, '0', STR_PAD_LEFT));
+
+            // ── INSERT INTO cemetery_records ───────────────────────────────
+            $db->query("
+                INSERT INTO cemetery_records (
+                    record_code, deceased_name, address, date_of_death, burial_date,
+                    grave_type, block, lot, layer,
+                    status, payer_name, payer_contact, email,
+                    total_due, particulars,
+                    created_by, created_at
+                ) VALUES (
+                    :record_code, :deceased_name, :address, :date_of_death, :burial_date,
+                    :grave_type, :block, :lot, :layer,
+                    'Active', :payer_name, :payer_contact, :email,
+                    :total_due, :particulars,
+                    :created_by, NOW()
+                )
+            ");
+            $db->bind(':record_code',   $record_code);
+            $db->bind(':deceased_name', $deceased_name);
+            $db->bind(':address',       $address);
+            $db->bind(':date_of_death', $date_of_death);
+            $db->bind(':burial_date',   $burial_date ?: null);
+            $db->bind(':grave_type',    $grave_type);
+            $db->bind(':block',         $block);
+            $db->bind(':lot',           $lot);
+            $db->bind(':layer',         $layer);
+            $db->bind(':payer_name',    $payer_name    ?: null);
+            $db->bind(':payer_contact', $payer_contact ?: null);
+            $db->bind(':email',         $email         ?: null);
+            $db->bind(':total_due',     $total_due);
+            $db->bind(':particulars',   $particulars);
+            $db->bind(':created_by',    $staff_user_id);
+            $db->execute();
+
+            $record_id = $db->lastInsertId();
+
+            // ── INSERT INTO payments (staff_payments_history) ──────────────
+            if ($original_amount > 0) {
+                $or_number      = 'OR-' . date('Ymd') . '-' . str_pad(rand(1000, 9999), 4, '0', STR_PAD_LEFT);
+                $balance_before = $total_due;
+                $balance_after  = 0;
+                $due_date       = date('Y-m-d', strtotime('+1 year'));
+
+                $db->query("
+                    INSERT INTO payments (
+                        record_id, or_number, payer_name, payer_contact,
+                        amount, balance_before, balance_after,
+                        status, particulars,
+                        date_paid, due_date, coverage_year,
+                        penalty_amount, remarks,
+                        created_by, created_at
+                    ) VALUES (
+                        :record_id, :or_number, :payer_name, :payer_contact,
+                        :amount, :balance_before, :balance_after,
+                        'confirmed', :particulars,
+                        :date_paid, :due_date, :coverage_year,
+                        :penalty_amount, :remarks,
+                        :created_by, NOW()
+                    )
+                ");
+                $db->bind(':record_id',      $record_id);
+                $db->bind(':or_number',      $or_number);
+                $db->bind(':payer_name',     $payer_name     ?: null);
+                $db->bind(':payer_contact',  $payer_contact  ?: null);
+                $db->bind(':amount',         $total_due);
+                $db->bind(':balance_before', $balance_before);
+                $db->bind(':balance_after',  $balance_after);
+                $db->bind(':particulars',    $particulars);
+                $db->bind(':date_paid',      date('Y-m-d'));
+                $db->bind(':due_date',       $due_date);
+                $db->bind(':coverage_year',  $coverage_year_range);
+                $db->bind(':penalty_amount', 0);
+                $db->bind(':remarks',        null);
+                $db->bind(':created_by',     $staff_user_id);
+                $db->execute();
+
+                // Update last_payment_date on the record
+                $db->query("UPDATE cemetery_records SET last_payment_date = :d WHERE id = :id");
+                $db->bind(':d',  date('Y-m-d'));
+                $db->bind(':id', $record_id);
+                $db->execute();
+            }
+
+            // ── AUTO STATUS UPDATE ─────────────────────────────────────────
+            if (function_exists('recalculateRecordBalance')) {
+                recalculateRecordBalance($record_id);
+            } else {
+                $db->query("SELECT total_due,
+                    COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.record_id = :rid AND p.status = 'confirmed'),0) AS total_paid,
+                    burial_date, last_payment_date
+                    FROM cemetery_records WHERE id = :rid2");
+                $db->bind(':rid',  $record_id);
+                $db->bind(':rid2', $record_id);
+                $rec = $db->single();
+                if ($rec) {
+                    $paid      = floatval($rec['total_paid']);
+                    $due       = floatval($rec['total_due']);
+                    $remaining = max(0, $due - $paid);
+                    $newStatus = 'Active';
+
+                    if ($remaining > 0 && !empty($rec['burial_date'])) {
+                        $today    = new DateTime();
+                        $dueDate  = new DateTime($rec['burial_date']);
+                        $dueDate->modify('+5 years');
+
+                        $lastPayment = !empty($rec['last_payment_date'])
+                            ? $rec['last_payment_date']
+                            : ($rec['burial_date'] ?? null);
+
+                        $yearsUnpaid = $lastPayment
+                            ? floor((time() - strtotime($lastPayment)) / (365.25 * 86400))
+                            : 999;
+
+                        if ($yearsUnpaid >= 5 && $remaining > 0) {
+                            $newStatus = 'For Pull-Out';
+                        } elseif ($today > $dueDate && $remaining > 0) {
+                            $newStatus = 'Delinquent';
+                        } elseif ($today <= $dueDate && $today->diff($dueDate)->days <= 7 && $remaining > 0) {
+                            $newStatus = 'Due';
+                        } else {
+                            $newStatus = 'Active';
+                        }
+                    }
+
+                    $db->query("UPDATE cemetery_records SET status = :s WHERE id = :id");
+                    $db->bind(':s',  $newStatus);
+                    $db->bind(':id', $record_id);
+                    $db->execute();
+                }
+            }
+
+            $db->commit();
+
+            // ── EMAIL CONFIRMATION ─────────────────────────────────────────
+            if (!empty($email) && filter_var($email, FILTER_VALIDATE_EMAIL) && function_exists('sendEmail')) {
+                $siteName   = defined('SITE_NAME') ? SITE_NAME : 'Cemetery Records System';
+                $subject    = "Record Created — {$record_code} | {$siteName}";
+                $emailBody = "<!DOCTYPE html><html><head><meta charset='UTF-8'></head>
+                <body style='font-family:Arial,sans-serif;background:#f4f4f4;margin:0;padding:0;'>
+                <div style='max-width:600px;margin:30px auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.1);'>
+                    <div style='background:#1a3c5e;color:#fff;padding:28px 32px;'>
+                        <h1 style='margin:0;font-size:22px;'>🏛 Cemetery Record Created</h1>
+                        <p style='margin:4px 0 0;opacity:.8;font-size:13px;'>{$siteName}</p>
+                    </div>
+                    <div style='padding:28px 32px;'>
+                        <p>Dear <strong>" . htmlspecialchars($payer_name ?: 'Payer') . "</strong>,</p>
+                        <p>A cemetery record has been created for your reference.</p>
+                        <table style='width:100%;border-collapse:collapse;font-size:14px;'>
+                            <tr><td style='padding:8px;color:#666;'>Record Code</td><td style='font-weight:700;'>" . htmlspecialchars($record_code) . "</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Deceased</td><td>" . htmlspecialchars($deceased_name) . "</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Location</td><td>Block {$block} • Lot {$lot} • Layer {$layer}</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Grave Type</td><td>" . htmlspecialchars($grave_type) . "</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Coverage Years</td><td style='font-weight:700;'>{$coverage_year_range}</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Total Paid</td><td style='font-weight:700;color:#1a3c5e;'>₱" . number_format($total_due,2) . "</td></tr>
+                            <tr><td style='padding:8px;color:#666;'>Payment Status</td><td><strong>✅ Confirmed</strong></td></tr>
+                        </table>
+                    </div>
+                    <div style='background:#f8fafc;padding:16px 32px;text-align:center;font-size:12px;color:#94a3b8;border-top:1px solid #e2e8f0;'>
+                        &copy; " . date('Y') . " {$siteName}
+                    </div>
+                </div></body></html>";
+                sendEmail($email, $subject, $emailBody);
+            }
+
+            if (function_exists('logAudit')) {
+                logAudit($staff_user_id, 'staff_add_record',
+                    "Staff created record {$record_code} for {$deceased_name} | Coverage: {$coverage_year_range}"
+                    . " | Total Paid: ₱" . number_format($total_due,2));
+            }
+
+            // Redirect to staff records list — adjust path to your staff records page
+            header('Location: records.php?success=1&new_record_id=' . $record_id);
+            exit;
+
+        } catch (Exception $e) {
+            $db->rollback();
+            error_log('Staff add record error: ' . $e->getMessage());
+            $error = 'Database error: ' . $e->getMessage();
+        }
+
+    } else {
+        $error = '<strong>Validation Errors:</strong><ul>' .
+            implode('', array_map(fn($e) => '<li>' . htmlspecialchars($e) . '</li>', $validationErrors)) .
+            '</ul>';
+    }
+}
+?>
+<?php include __DIR__ . '/../templates/header.php'; ?>
+
+<style>
+/* ── INHERIT ADMIN STYLES EXACTLY ── */
+.form-section {
+    background: #fff; border-radius: 12px; padding: 25px; margin-bottom: 25px;
+    border: 1px solid #e2e8f0; box-shadow: 0 2px 10px rgba(0,0,0,.05);
+}
+.section-title {
+    color: #1e293b; margin-bottom: 20px; padding-bottom: 12px;
+    border-bottom: 3px solid #3b82f6; font-weight: 700;
+}
+.location-preview {
+    background: #e3f2fd; padding: 12px; border-radius: 8px;
+    font-family: 'Courier New', monospace; font-weight: 600; color: #1976d2;
+    border-left: 5px solid #2196f3;
+}
+
+/* ── STAFF HEADER: teal-green gradient to distinguish from admin blue ── */
+.ar-header {
+    background: linear-gradient(135deg, #134e4a 0%, #0d9488 100%);
+    border-radius: 14px; padding: 1.25rem 1.75rem; margin-bottom: 1.5rem; color: #fff;
+}
+.ar-header h2 { color: #fff; margin: 0; font-size: 1.4rem; font-weight: 800; }
+
+/* Staff badge shown in header */
+.staff-role-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: rgba(255,255,255,.18); border: 1.5px solid rgba(255,255,255,.4);
+    border-radius: 20px; padding: 3px 14px; font-size: .78rem; font-weight: 700;
+    color: #fff; letter-spacing: .5px;
+}
+
+/* Coverage Year Range */
+.coverage-range-display {
+    background: linear-gradient(135deg, #f0f9ff, #e0f2fe);
+    border: 2px solid #38bdf8; border-radius: 10px;
+    padding: 12px 16px; font-size: .9rem; font-weight: 700;
+    color: #0369a1; text-align: center; margin-top: 8px; display: none;
+}
+.coverage-range-display .yr-badge {
+    display: inline-block; background: #0284c7; color: #fff;
+    border-radius: 6px; padding: 2px 10px; font-size: 1rem; margin: 0 4px;
+}
+.year-span-indicator { font-size: .78rem; color: #475569; margin-top: 4px; }
+
+/* ── DIRECT INSERT NOTICE: teal instead of green to signal staff ── */
+.staff-confirmed-notice {
+    background: #f0fdfa; border: 1.5px solid #5eead4;
+    border-radius: 8px; padding: 12px 16px; font-size: .85rem;
+}
+.staff-confirmed-notice strong { color: #0f766e; }
+
+/* FORCE ALL TEXT INSIDE FORM SECTIONS TO BLACK */
+.form-section h5,
+.form-section label,
+.form-section p,
+.form-section span,
+.form-section small,
+.form-section div,
+.form-section input,
+.form-section textarea,
+.form-section select {
+    color: #000 !important;
+}
+.form-control,
+.form-select,
+.form-control:focus,
+.form-select:focus {
+    color: #000 !important;
+    background-color: #fff !important;
+}
+.form-select option {
+    color: #000 !important;
+    background-color: #fff !important;
+}
+.coverage-range-display {
+    color: #1e293b !important;
+    background: #f0f9ff;
+    border: 2px solid #38bdf8;
+    border-radius: 10px;
+    padding: 12px 16px;
+    font-weight: 700;
+}
+.yr-badge {
+    color: #fff !important;
+}
+</style>
+
+<div class="container-fluid px-4">
+
+    <div class="ar-header d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
+        <div>
+            <div class="d-flex align-items-center gap-2 mb-1">
+                <h2><i class="bi bi-plus-circle-fill me-2"></i>Add New Cemetery Record</h2>
+                <span class="staff-role-badge"><i class="bi bi-person-badge me-1"></i>STAFF PORTAL</span>
+            </div>
+            <p style="margin:0;color:rgba(255,255,255,.8);font-size:.84rem;">
+                LGU-compliant | Auto Control # | Coverage Year Range | Direct Insert → Records &amp; Payments
+            </p>
         </div>
-      </nav>
-
-      <!-- ══════ PAGE CONTENT ══════ -->
-      <div class="container-fluid">
-
-        <!-- Staff notice -->
-        <div class="staff-notice">
-          <i class="fas fa-info-circle"></i>
-          <span>You are adding a new burial record. All fields marked with <span style="color:#dc2626;">*</span> are required. Payment information is optional at this stage.</span>
-        </div>
-
-        <!-- Page header -->
-        <div class="page-header">
-          <div>
-            <p class="page-header-title"><i class="fas fa-plus-circle text-primary mr-2"></i>Add New Cemetery Record</p>
-            <p class="page-header-sub">Create a new burial record with optional initial payment information</p>
-          </div>
-          <a href="view_records.php" class="btn btn-secondary"><i class="fas fa-arrow-left mr-2"></i>Back to Records</a>
-        </div>
-
-        <!-- Alert placeholder -->
-        <div id="formAlert" style="display:none;" class="alert alert-danger mb-3">
-          <i class="fas fa-exclamation-circle mr-2"></i><span id="formAlertMsg"></span>
-        </div>
-
-        <form id="recordForm" action="add_record.php" method="POST" onsubmit="return confirmSubmission()">
-
-          <!-- ── Section 1: Deceased Information ── -->
-          <div class="form-section blue">
-            <div class="form-section-title" style="color:#1a2340;">
-              <i class="fas fa-cross" style="color:#2563eb;"></i> Deceased Information
-            </div>
-            <div class="row">
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Name of Deceased <span class="required-star">*</span></label>
-                <input type="text" class="form-control" id="deceased_name" name="deceased_name" required
-                       placeholder="Full name of the deceased">
-              </div>
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Funeral Date (San o gn lubong) <span class="required-star">*</span></label>
-                <input type="date" class="form-control" id="date_of_burial" name="date_of_burial" required>
-              </div>
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Funeral Time</label>
-                <input type="time" class="form-control" id="funeral_time" name="funeral_time">
-                <div class="form-hint"><i class="fas fa-info-circle mr-1"></i>Optional – enter the scheduled funeral time</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- ── Section 2: Lot Information ── -->
-          <div class="form-section green">
-            <div class="form-section-title">
-              <i class="fas fa-map-marker-alt" style="color:#16a34a;"></i> Lot Information
-            </div>
-            <div class="row">
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Lot Number <span class="required-star">*</span></label>
-                <input type="text" class="form-control" id="lot_number" name="lot_number" required
-                       placeholder="e.g., LOT-042">
-              </div>
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Block Number</label>
-                <input type="text" class="form-control" id="block_number" name="block_number"
-                       placeholder="e.g., Block A">
-              </div>
-              <div class="col-12 mb-3">
-                <label class="form-label">Address / Location Notes</label>
-                <textarea class="form-control" id="address" name="address" rows="2"
-                          placeholder="Additional location details..."></textarea>
-              </div>
-            </div>
-          </div>
-
-          <!-- ── Section 3: Payer Information ── -->
-          <div class="form-section purple">
-            <div class="form-section-title">
-              <i class="fas fa-user-tie" style="color:#7c3aed;"></i> Payer / Contact Information
-            </div>
-            <div class="row">
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Payer Name <span class="required-star">*</span></label>
-                <input type="text" class="form-control" id="payer_name" name="payer_name" required
-                       list="payerList" placeholder="Name of the responsible payer">
-                <datalist id="payerList">
-                  <!-- Populated by autocomplete in production -->
-                </datalist>
-                <div class="form-hint"><i class="fas fa-info-circle mr-1"></i>Start typing to search existing payer names</div>
-              </div>
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Contact Number</label>
-                <input type="text" class="form-control" id="payer_contact" name="payer_contact"
-                       placeholder="e.g., 09xx-xxx-xxxx">
-              </div>
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Email Address</label>
-                <input type="email" class="form-control" id="payer_email" name="payer_email"
-                       placeholder="optional@email.com">
-              </div>
-            </div>
-          </div>
-
-          <!-- ── Section 4: Payment Information ── -->
-          <div class="form-section orange">
-            <div class="form-section-title">
-              <i class="fas fa-receipt" style="color:#ea580c;"></i> Payment Information
-              <span style="font-size:.68rem;color:#64748b;font-weight:500;margin-left:.5rem;">(Optional – can be added later)</span>
-            </div>
-            <div class="row">
-              <div class="col-md-6 mb-3">
-                <label class="form-label">OR Number</label>
-                <div style="position:relative;">
-                  <input type="text" class="form-control" id="or_number" name="or_number"
-                         placeholder="e.g., OR-202603-00001" autocomplete="off">
-                  <div class="or-checking" id="orChecking" style="display:none;">
-                    <div class="or-spinner" id="orSpinner" style="display:inline-block;"></div>
-                    <span style="margin-left:.4rem;">Checking availability…</span>
-                  </div>
-                  <div class="valid-feedback" id="orValid" style="display:none;"><i class="fas fa-check-circle mr-1"></i>OR Number is available</div>
-                  <div class="invalid-feedback" id="orInvalid" style="display:none;"></div>
-                </div>
-                <div class="form-hint">Must be unique. System will warn you of duplicates.</div>
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Total Amount to Pay</label>
-                <div class="input-group">
-                  <span class="input-group-text">₱</span>
-                  <input type="number" class="form-control" id="payment_amount" name="payment_amount"
-                         step="0.01" min="0" placeholder="0.00" oninput="updatePreview()">
-                </div>
-                <div class="form-hint">Annual maintenance fee: ₱500.00</div>
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Payment Date</label>
-                <input type="date" class="form-control" id="payment_date" name="payment_date"
-                       onchange="updateDueDate(); updatePreview();">
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Coverage Year / Valid Until</label>
-                <input type="number" class="form-control" id="coverage_year" name="coverage_year"
-                       min="2000" max="2100" oninput="updatePreview()">
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Due Date <span style="font-size:.68rem;color:#64748b;">(Auto-calculated)</span></label>
-                <input type="text" class="form-control" id="due_date_display" readonly placeholder="Set payment date first">
-                <input type="hidden" id="due_date" name="due_date">
-                <div class="form-hint">1 year from payment date</div>
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Payment Status</label>
-                <select class="form-select" id="payment_status" name="payment_status" onchange="updatePreview()">
-                  <option value="unpaid" selected>Unpaid</option>
-                  <option value="partial">Partial</option>
-                  <option value="paid">Paid</option>
-                </select>
-                <div class="form-hint"><i class="fas fa-exclamation-triangle mr-1" style="color:#ea580c;"></i>"Paid" status will auto-lock this record</div>
-              </div>
-
-              <div class="col-md-6 mb-3">
-                <label class="form-label">Last Payment Update</label>
-                <input type="text" class="form-control" id="last_payment_update" readonly>
-                <div class="form-hint">Auto-generated timestamp</div>
-              </div>
-
-              <div class="col-12 mb-3">
-                <label class="form-label">Remarks / Notes</label>
-                <textarea class="form-control" id="remarks" name="remarks" rows="2"
-                          placeholder="Any additional notes about this record or payment…"></textarea>
-              </div>
-            </div>
-
-            <!-- Payment Preview -->
-            <div class="payment-preview" id="paymentPreview">
-              <div class="preview-title" id="previewTitle"><i class="fas fa-receipt"></i> Payment Summary Preview</div>
-              <div class="preview-row"><span class="preview-label">OR Number</span><span class="preview-value" id="previewOR">—</span></div>
-              <div class="preview-row"><span class="preview-label">Amount</span><span class="preview-value" id="previewAmount">—</span></div>
-              <div class="preview-row"><span class="preview-label">Payment Date</span><span class="preview-value" id="previewDate">—</span></div>
-              <div class="preview-row"><span class="preview-label">Coverage Year</span><span class="preview-value" id="previewYear">—</span></div>
-              <div class="preview-row"><span class="preview-label">Status</span><span class="preview-value" id="previewStatus">—</span></div>
-            </div>
-          </div>
-
-          <!-- Actions -->
-          <div class="d-flex justify-content-end" style="gap:.7rem;margin-top:.5rem;">
-            <a href="view_records.php" class="btn btn-secondary"><i class="fas fa-times mr-2"></i>Cancel</a>
-            <button type="submit" class="btn btn-primary" id="submitBtn">
-              <i class="fas fa-save mr-2"></i>Create Record
-            </button>
-          </div>
-
-        </form>
-      </div>
-      <!-- ══════ END PAGE CONTENT ══════ -->
+        <a href="records.php" class="btn btn-light btn-sm fw-bold shadow-sm">
+            <i class="bi bi-arrow-left me-1"></i>Back to Records
+        </a>
     </div>
 
-    <footer class="sticky-footer bg-white">
-      <div class="container my-auto">
-        <div class="copyright text-center my-auto" style="font-size:.74rem;color:#94a3b8;">
-          Cemetery Records &amp; Payment Management System &copy; 2025 &mdash; Municipality of Oton, Iloilo
+    <?php if ($error): ?>
+    <div class="alert alert-danger shadow-sm">
+        <i class="bi bi-exclamation-triangle-fill me-2"></i><?= $error ?>
+    </div>
+    <?php endif; ?>
+
+    <form method="POST" novalidate class="needs-validation" id="addRecordForm">
+
+        <!-- SECTION 1: DECEASED INFO -->
+        <div class="form-section">
+            <h5 class="section-title">👤 Deceased Information</h5>
+            <div class="row g-3">
+                <div class="col-lg-8">
+                    <label class="form-label fw-bold">Full Name <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" name="deceased_name" required maxlength="255"
+                        value="<?= htmlspecialchars($_POST['deceased_name'] ?? '') ?>"
+                        placeholder="Enter full name of deceased">
+                    <div class="invalid-feedback">Deceased full name is required.</div>
+                </div>
+                <div class="col-lg-4">
+                    <label class="form-label fw-bold">Date of Death <span class="text-danger">*</span></label>
+                    <input type="date" class="form-control" name="date_of_death" required
+                        value="<?= htmlspecialchars($_POST['date_of_death'] ?? '') ?>"
+                        max="<?= date('Y-m-d') ?>">
+                    <div class="invalid-feedback">Date of death is required.</div>
+                </div>
+                <div class="col-lg-6">
+                    <label class="form-label fw-bold">Burial Date</label>
+                    <input type="date" class="form-control" name="burial_date" id="burialDateInput"
+                        value="<?= htmlspecialchars($_POST['burial_date'] ?? '') ?>"
+                        max="<?= date('Y-m-d') ?>">
+                    <div class="form-text">Used for record-keeping and status tracking.</div>
+                </div>
+                <div class="col-12">
+                    <label class="form-label fw-bold">Address <span class="text-danger">*</span></label>
+                    <textarea class="form-control" name="address" rows="2" required maxlength="500"
+                        placeholder="Complete residential address"><?= htmlspecialchars($_POST['address'] ?? '') ?></textarea>
+                    <div class="invalid-feedback">Address is required.</div>
+                </div>
+            </div>
         </div>
-      </div>
-    </footer>
-  </div>
+
+        <!-- SECTION 2: GRAVE LOCATION -->
+        <div class="form-section">
+            <h5 class="section-title">⚰️ Grave Location Details</h5>
+            <div class="row g-3">
+                <div class="col-md-3">
+                    <label class="form-label fw-bold">Grave Type <span class="text-danger">*</span></label>
+                    <select class="form-select" name="grave_type" required id="graveTypeSelect">
+                        <option value="">-- Select --</option>
+                        <option value="Floor" <?= ($_POST['grave_type']??'')==='Floor'?'selected':'' ?>>Floor</option>
+                        <option value="Layer" <?= ($_POST['grave_type']??'')==='Layer'?'selected':'' ?>>Layer</option>
+                        <option value="Niche" <?= ($_POST['grave_type']??'')==='Niche'?'selected':'' ?>>Niche</option>
+                    </select>
+                    <div class="invalid-feedback">Grave type is required.</div>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label fw-bold">Block <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" name="block" required maxlength="20"
+                        value="<?= htmlspecialchars($_POST['block'] ?? '') ?>" placeholder="e.g. 1">
+                    <div class="invalid-feedback">Block is required.</div>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label fw-bold">Lot <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" name="lot" required maxlength="20"
+                        value="<?= htmlspecialchars($_POST['lot'] ?? '') ?>" placeholder="e.g. 15">
+                    <div class="invalid-feedback">Lot is required.</div>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label fw-bold">Layer <span class="text-danger">*</span></label>
+                    <input type="number" class="form-control" name="layer" min="1" max="50" required
+                        value="<?= htmlspecialchars($_POST['layer'] ?? '1') ?>">
+                    <div class="invalid-feedback">Layer (1–50) is required.</div>
+                </div>
+            </div>
+            <div class="mt-4 p-3 bg-light rounded-3 location-preview border shadow-sm">
+                <div class="d-flex justify-content-between align-items-center">
+                    <strong>📍 Location Preview:</strong>
+                    <span id="locationStatus" class="badge bg-secondary">Enter details</span>
+                </div>
+                <code id="locationPreview" class="d-block mt-2 fs-6">Block [ ] Lot [ ] Layer [ ]</code>
+            </div>
+        </div>
+
+        <!-- SECTION 3: PAYER INFO -->
+        <div class="form-section">
+            <h5 class="section-title">🧾 Payer Information</h5>
+            <div class="row g-3">
+                <div class="col-lg-4">
+                    <label class="form-label fw-bold">Payer Name</label>
+                    <input type="text" class="form-control" name="payer_name" maxlength="255"
+                        value="<?= htmlspecialchars($_POST['payer_name'] ?? '') ?>"
+                        placeholder="Enter payer full name">
+                </div>
+                <div class="col-lg-4">
+                    <label class="form-label fw-bold">Payer Contact</label>
+                    <input type="text" class="form-control" name="payer_contact" maxlength="20"
+                        value="<?= htmlspecialchars($_POST['payer_contact'] ?? '') ?>"
+                        placeholder="09xxxxxxxxx">
+                </div>
+                <div class="col-lg-4">
+                    <label class="form-label fw-bold">Payer Email</label>
+                    <input type="email" class="form-control" name="email" maxlength="255"
+                        value="<?= htmlspecialchars($_POST['email'] ?? '') ?>"
+                        placeholder="example@domain.com">
+                    <div class="form-text">Email confirmation will be sent upon record creation.</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- SECTION 4: PAYMENT PARTICULARS -->
+        <div class="form-section">
+            <h5 class="section-title">💰 Payment Particulars (LGU Rules Apply)</h5>
+
+            <!-- Coverage Year Range -->
+            <div class="row g-3 mb-3">
+                <div class="col-12">
+                    <label class="form-label fw-bold">
+                        📅 Coverage Year Range <span class="text-danger">*</span>
+                    </label>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small text-muted">From Year</label>
+                    <input type="number" class="form-control fw-bold" name="coverage_year_from"
+                        id="coverageFrom"
+                        min="1900" max="<?= date('Y') + 50 ?>"
+                        value="<?= htmlspecialchars($_POST['coverage_year_from'] ?? date('Y')) ?>"
+                        required>
+                    <div class="invalid-feedback">Start year is required.</div>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label small text-muted">To Year</label>
+                    <input type="number" class="form-control fw-bold" name="coverage_year_to"
+                        id="coverageTo"
+                        min="1900" max="<?= date('Y') + 50 ?>"
+                        value="<?= htmlspecialchars($_POST['coverage_year_to'] ?? (date('Y') + 4)) ?>"
+                        required>
+                    <div class="invalid-feedback">End year is required.</div>
+                </div>
+                <div class="col-md-6 d-flex align-items-end">
+                    <div id="coverageRangeDisplay" class="coverage-range-display w-100">
+                        Coverage: <span class="yr-badge" id="yrFromBadge"></span> – <span class="yr-badge" id="yrToBadge"></span>
+                        <div class="year-span-indicator" id="yrSpanText"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <label class="form-label fw-bold">Particulars (Auto-set)</label>
+                    <input type="hidden" name="particulars" id="particularsHidden" value="New Niche">
+                    <input type="text" class="form-control" id="particularsDisplay" value="New Niche" readonly>
+                    <div class="form-text">Automatically assigned based on grave type and coverage years.</div>
+                </div>
+                <div class="col-lg-6">
+                    <label class="form-label fw-bold">
+                        Amount <span class="text-danger">*</span>
+                    </label>
+                    <div class="input-group">
+                        <span class="input-group-text fw-bold">₱</span>
+                        <input type="number" class="form-control" name="total_due" id="amountInput"
+                            step="0.01" min="0.01"
+                            value="<?= htmlspecialchars($_POST['total_due'] ?? '') ?>"
+                            placeholder="0.00" required>
+                        <button type="button" class="btn btn-outline-secondary" id="clearAmount">
+                            <i class="bi bi-x"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Staff confirmed notice -->
+                <div class="col-12">
+                    <div class="staff-confirmed-notice">
+                        <i class="bi bi-person-check-fill me-1" style="color:#0d9488;"></i>
+                        <strong>Staff Submission:</strong> Record will be saved as <strong>✅ Confirmed</strong> with an auto-generated OR number
+                        and will appear <strong>immediately</strong> in
+                        <span class="badge bg-teal text-white" style="background:#0d9488!important;">Staff Records</span> and
+                        <span class="badge bg-teal text-white" style="background:#0d9488!important;">Staff Payments History</span>.
+                        No pending step required.
+                        Auto-status: 🟢 Active / 🟡 Due / 🔴 Delinquent / ⚫ For Pull-Out.
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Submit -->
+        <div class="text-end mt-4 mb-4">
+            <a href="
+            records.php" class="btn btn-secondary btn-lg me-2">
+                <i class="bi bi-arrow-left me-1"></i>Cancel
+            </a>
+            <button type="button" class="btn btn-lg px-5 shadow-lg fw-bold" id="btnCreateRecord"
+                style="background:linear-gradient(135deg,#134e4a,#0d9488);color:#fff;border:none;">
+                <i class="bi bi-check-lg me-2"></i>Create Record
+            </button>
+        </div>
+
+    </form>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/4.6.2/js/bootstrap.bundle.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/startbootstrap-sb-admin-2/4.1.4/js/sb-admin-2.min.js"></script>
-
 <script>
-  // ── Live date ─────────────────────────────────────────
-  const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-  const now = new Date();
-  document.getElementById('currentDate').textContent = months[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear();
+document.addEventListener('DOMContentLoaded', function () {
 
-  // ── Set default values ────────────────────────────────
-  document.getElementById('last_payment_update').value = now.toLocaleDateString('en-US', {year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit'});
-  document.getElementById('coverage_year').value = now.getFullYear();
-  // Default payment date to today
-  document.getElementById('payment_date').value = now.toISOString().split('T')[0];
-  updateDueDate();
+    const fmt = v => '₱' + parseFloat(v).toLocaleString('en-PH', {minimumFractionDigits:2, maximumFractionDigits:2});
 
-  // ── Due date auto-calculate ───────────────────────────
-  function updateDueDate() {
-    const paymentDate = document.getElementById('payment_date').value;
-    const dueDateDisplay = document.getElementById('due_date_display');
-    const dueDateHidden = document.getElementById('due_date');
-    if (paymentDate) {
-      const due = new Date(paymentDate);
-      due.setFullYear(due.getFullYear() + 1);
-      dueDateDisplay.value = due.toLocaleDateString('en-US', {year:'numeric',month:'long',day:'numeric'});
-      dueDateHidden.value = due.toISOString().split('T')[0];
-    }
-  }
+    const graveTypeSelect    = document.getElementById('graveTypeSelect');
+    const particularsHidden  = document.getElementById('particularsHidden');
+    const particularsDisplay = document.getElementById('particularsDisplay');
+    const amountInput        = document.getElementById('amountInput');
+    const coverageFrom       = document.getElementById('coverageFrom');
+    const coverageTo         = document.getElementById('coverageTo');
+    const coverageRangeDisp  = document.getElementById('coverageRangeDisplay');
+    const yrFromBadge        = document.getElementById('yrFromBadge');
+    const yrToBadge          = document.getElementById('yrToBadge');
+    const yrSpanText         = document.getElementById('yrSpanText');
 
-  // ── Payment preview ───────────────────────────────────
-  function updatePreview() {
-    const or     = document.getElementById('or_number').value.trim();
-    const amount = parseFloat(document.getElementById('payment_amount').value) || 0;
-    const date   = document.getElementById('payment_date').value;
-    const year   = document.getElementById('coverage_year').value;
-    const status = document.getElementById('payment_status').value;
-    const preview = document.getElementById('paymentPreview');
+    // ── Coverage Year Range ───────────────────────────────────────────────
+    function updateCoverageDisplay() {
+        const fromVal = parseInt(coverageFrom.value) || 0;
+        const toVal   = parseInt(coverageTo.value)   || 0;
 
-    if (!or && amount === 0 && !date) {
-      preview.style.display = 'none';
-      return;
-    }
+        if (fromVal && toVal) {
+            yrFromBadge.textContent = fromVal;
+            yrToBadge.textContent   = toVal;
+            coverageRangeDisp.style.display = 'block';
 
-    // Determine auto-status based on amount
-    let displayStatus = status;
-    let cls = 'unpaid';
-    if (amount >= 500) { displayStatus = 'Paid ✓'; cls = 'paid'; }
-    else if (amount > 0) { displayStatus = 'Partial'; cls = 'partial'; }
-    else { displayStatus = 'Unpaid'; cls = 'unpaid'; }
-
-    preview.className = 'payment-preview ' + cls;
-    preview.style.display = 'block';
-
-    const titleEl = document.getElementById('previewTitle');
-    titleEl.className = 'preview-title ' + cls;
-
-    document.getElementById('previewOR').textContent     = or || '(auto-generated)';
-    document.getElementById('previewAmount').textContent = amount ? '₱' + amount.toFixed(2) : '—';
-    document.getElementById('previewDate').textContent   = date ? new Date(date + 'T00:00:00').toLocaleDateString('en-US',{year:'numeric',month:'long',day:'numeric'}) : '—';
-    document.getElementById('previewYear').textContent   = year || '—';
-    document.getElementById('previewStatus').textContent = displayStatus;
-  }
-
-  // ── OR Number real-time validation ───────────────────
-  let orTimer = null;
-  document.getElementById('or_number').addEventListener('input', function() {
-    const val = this.value.trim();
-    const orValid = document.getElementById('orValid');
-    const orInvalid = document.getElementById('orInvalid');
-    const orChecking = document.getElementById('orChecking');
-
-    orValid.style.display = 'none';
-    orInvalid.style.display = 'none';
-    orChecking.style.display = 'none';
-    this.classList.remove('is-valid','is-invalid');
-
-    if (val.length < 3) { updatePreview(); return; }
-
-    clearTimeout(orTimer);
-    orTimer = setTimeout(() => {
-      orChecking.style.display = 'flex';
-      // Simulate AJAX check (in production: POST to add_record.php?action=validate_or)
-      setTimeout(() => {
-        orChecking.style.display = 'none';
-        // Demo: flag if starts with "TAKEN"
-        if (val.toUpperCase().startsWith('TAKEN')) {
-          this.classList.add('is-invalid');
-          orInvalid.textContent = 'OR Number already exists. Please use a unique OR Number.';
-          orInvalid.style.display = 'block';
+            const span = (toVal - fromVal) + 1;
+            yrSpanText.textContent = span + ' year' + (span !== 1 ? 's' : '') + ' of coverage';
+            yrSpanText.style.color = '#065f46';
         } else {
-          this.classList.add('is-valid');
-          orValid.style.display = 'block';
+            coverageRangeDisp.style.display = 'none';
         }
-        updatePreview();
-      }, 600);
-    }, 500);
-  });
-
-  // Also update preview on OR blur
-  document.getElementById('or_number').addEventListener('blur', updatePreview);
-
-  // ── Form confirmation ─────────────────────────────────
-  function confirmSubmission() {
-    const deceased = document.getElementById('deceased_name').value.trim();
-    const burial   = document.getElementById('date_of_burial').value;
-    const lot      = document.getElementById('lot_number').value.trim();
-    const payer    = document.getElementById('payer_name').value.trim();
-    const alertEl  = document.getElementById('formAlert');
-    const alertMsg = document.getElementById('formAlertMsg');
-
-    if (!deceased || !burial || !lot || !payer) {
-      alertMsg.textContent = 'Please fill in all required fields: Deceased Name, Funeral Date, Lot Number, and Payer Name.';
-      alertEl.style.display = 'block';
-      window.scrollTo({top:0, behavior:'smooth'});
-      return false;
+        updateParticulars();
     }
-    alertEl.style.display = 'none';
 
-    const or     = document.getElementById('or_number').value.trim();
-    const amount = document.getElementById('payment_amount').value;
-    const date   = document.getElementById('payment_date').value;
-    const status = document.getElementById('payment_status').value;
+    coverageFrom.addEventListener('input', updateCoverageDisplay);
+    coverageTo.addEventListener('input', updateCoverageDisplay);
 
-    let msg = 'Are you sure you want to create this record?';
-    if (or && amount && date) {
-      msg += '\n\nPayment Details:';
-      msg += '\n• OR Number: ' + or;
-      msg += '\n• Amount: ₱' + parseFloat(amount).toFixed(2);
-      msg += '\n• Date: ' + date;
-      msg += '\n• Status: ' + status;
-      if (status === 'paid') {
-        msg += '\n\n⚠ WARNING: Selecting "Paid" will AUTO-LOCK this record!';
-      }
+    // ── Particulars ───────────────────────────────────────────────────────
+    function updateParticulars() {
+        const gt   = graveTypeSelect.value || 'Niche';
+        const from = coverageFrom.value || '—';
+        const to   = coverageTo.value   || '—';
+        const label = 'New ' + gt + ' (' + from + '-' + to + ')';
+        particularsHidden.value  = label;
+        particularsDisplay.value = label;
     }
-    return confirm(msg);
-  }
+    if (graveTypeSelect) graveTypeSelect.addEventListener('change', updateParticulars);
+
+    document.getElementById('clearAmount').addEventListener('click', function () {
+        amountInput.value = '';
+    });
+
+    // ── Location Preview ─────────────────────────────────────────────────
+    function updateLocationPreview() {
+        const block  = document.querySelector('input[name="block"]').value.trim();
+        const lot    = document.querySelector('input[name="lot"]').value.trim();
+        const layer  = document.querySelector('input[name="layer"]').value.trim();
+        const prev   = document.getElementById('locationPreview');
+        const status = document.getElementById('locationStatus');
+        if (block && lot && layer) {
+            prev.textContent   = 'Block ' + block + ' • Lot ' + lot + ' • Layer ' + layer;
+            status.textContent = '✅ Valid';
+            status.className   = 'badge bg-success';
+        } else {
+            prev.textContent   = 'Block [ ] Lot [ ] Layer [ ]';
+            status.textContent = '⚠️ Incomplete';
+            status.className   = 'badge bg-warning text-dark';
+        }
+    }
+    ['block','lot','layer'].forEach(f => {
+        const el = document.querySelector('input[name="'+f+'"]');
+        if (el) el.addEventListener('input', updateLocationPreview);
+    });
+
+    // ── Submit ────────────────────────────────────────────────────────────
+    document.getElementById('btnCreateRecord').addEventListener('click', function () {
+        const form = document.getElementById('addRecordForm');
+        if (!form.checkValidity()) {
+            form.classList.add('was-validated');
+            const first = form.querySelector(':invalid');
+            if (first) { first.scrollIntoView({behavior:'smooth',block:'center'}); first.focus(); }
+            return;
+        }
+
+        const fromVal = parseInt(coverageFrom.value) || 0;
+        const toVal   = parseInt(coverageTo.value)   || 0;
+        const span    = (toVal - fromVal) + 1;
+
+        if (fromVal > toVal) {
+            Swal.fire({
+                title: 'Invalid Year Range',
+                text: '"From Year" must not be later than "To Year".',
+                icon: 'error'
+            });
+            return;
+        }
+
+        const base     = parseFloat(amountInput.value) || 0;
+        const gt       = graveTypeSelect.value || '—';
+        const deceased = document.querySelector('input[name="deceased_name"]').value || '—';
+        const bk       = document.querySelector('input[name="block"]').value || '—';
+        const lt       = document.querySelector('input[name="lot"]').value   || '—';
+
+        Swal.fire({
+            title: 'Create Cemetery Record?',
+            html:
+                'Deceased: <strong>' + deceased + '</strong><br>' +
+                'Location: Block ' + bk + ' • Lot ' + lt + '<br>' +
+                'Grave Type: <strong>' + gt + '</strong><br>' +
+                'Coverage: <strong>' + fromVal + '-' + toVal + '</strong> (' + span + ' years)<br>' +
+                'Amount: <strong>' + fmt(base) + '</strong><br>' +
+                'Status: <strong style="color:#065f46;">✅ Confirmed</strong><br>' +
+                '<hr><small class="text-muted">Record will appear immediately in <strong>Staff Records</strong> and <strong>Staff Payments History</strong>.</small>',
+            icon: 'question',
+            showCancelButton: true,
+            confirmButtonText: '✅ Yes, Create Record',
+            cancelButtonText:  'Cancel',
+            confirmButtonColor: '#0d9488',
+            cancelButtonColor:  '#6c757d',
+        }).then(result => {
+            if (result.isConfirmed) {
+                Swal.fire({
+                    title: 'Creating record…',
+                    text: 'Please wait.',
+                    allowOutsideClick: false,
+                    allowEscapeKey: false,
+                    didOpen: () => Swal.showLoading()
+                });
+                form.submit();
+            }
+        });
+    });
+
+    // Init
+    updateLocationPreview();
+    updateCoverageDisplay();
+});
 </script>
-</body>
-</html>
+
+<?php include __DIR__ . '/../templates/footer.php'; ?>

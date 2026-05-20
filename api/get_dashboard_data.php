@@ -69,15 +69,15 @@ try {
     // 1. Payment Status per RECORD - FIXED SQL (use direct fallback like dashboard.php)
     $defaultFee = defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500.00;
     $db->query("SELECT 
-        COUNT(CASE WHEN COALESCE(payment_totals.total_paid, 0) >= COALESCE(cr.total_amount_to_pay, " . $defaultFee . ") THEN 1 END) as paid_count,
-        COUNT(CASE WHEN COALESCE(payment_totals.total_paid, 0) > 0 AND COALESCE(payment_totals.total_paid, 0) < COALESCE(cr.total_amount_to_pay, " . $defaultFee . ") THEN 1 END) as partial_count,
+COALESCE(payment_totals.total_paid, 0) >= COALESCE(fs.fee_per_year * 5, " . $defaultFee * 5 . ") THEN 1 END) as paid_count,
+COALESCE(payment_totals.total_paid, 0) > 0 AND COALESCE(payment_totals.total_paid, 0) < COALESCE(fs.fee_per_year * 5, " . $defaultFee * 5 . ") THEN 1 END) as partial_count,
         COUNT(CASE WHEN COALESCE(payment_totals.total_paid, 0) = 0 THEN 1 END) as unpaid_count,
         COUNT(DISTINCT cr.id) as total_count
     FROM cemetery_records cr 
-    LEFT JOIN (
+LEFT JOIN (
         SELECT record_id, SUM(amount) as total_paid 
-        FROM payments 
-        WHERE payment_status IN ('paid', 'confirmed', 'partial')
+        FROM payments p
+        WHERE p.status IN ('paid', 'confirmed', 'partial', 'Confirmed')
         GROUP BY record_id
     ) payment_totals ON cr.id = payment_totals.record_id");
     $db->execute();
@@ -103,14 +103,14 @@ try {
     // 2. Monthly payments (current year)
     $currentYear = date('Y');
     $monthlyPaymentData = array_fill(0, 12, 0);
-    $db->query("SELECT MONTH(date_paid) as month_num, SUM(amount) as total_amount
-                FROM payments 
-                WHERE YEAR(date_paid) = :year 
-                AND payment_status IN ('confirmed', 'paid', 'partial')
-                AND date_paid IS NOT NULL
-                GROUP BY MONTH(date_paid)
-                ORDER BY month_num ASC");
-    $db->bind(':year', $currentYear);
+$db->query("SELECT MONTH(date_paid) as month_num, SUM(amount) as total_amount
+FROM payments p
+WHERE YEAR(date_paid) = :year 
+AND p.status IN ('confirmed', 'paid', 'partial', 'Confirmed')
+AND date_paid IS NOT NULL
+GROUP BY MONTH(date_paid)
+ORDER BY month_num ASC");
+$db->bind(':year', $currentYear);
     $db->execute();
     $monthlyPayments = $db->resultSet();
     
@@ -123,14 +123,14 @@ try {
     $response['data']['monthly_payments']['data'] = $monthlyPaymentData;
 
     // 3. Yearly payments (last 10 years)
-    $db->query("SELECT YEAR(date_paid) as payment_year, SUM(amount) as total_amount
-                FROM payments 
-                WHERE payment_status IN ('confirmed', 'paid', 'partial')
-                AND date_paid IS NOT NULL
-                GROUP BY YEAR(date_paid)
-                ORDER BY payment_year DESC
-                LIMIT 10");
-    $db->execute();
+$db->query("SELECT YEAR(date_paid) as payment_year, SUM(amount) as total_amount
+FROM payments p
+WHERE p.status IN ('confirmed', 'paid', 'partial', 'Confirmed')
+AND date_paid IS NOT NULL
+GROUP BY YEAR(date_paid)
+ORDER BY payment_year DESC
+LIMIT 10");
+$db->execute();
     $yearlyPayments = $db->resultSet();
     
     $yearlyLabels = [];
@@ -241,11 +241,11 @@ try {
     $db->execute();
     $totalRecords = $db->single()['total'] ?? 0;
     
-    $db->query("SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE payment_status IN ('confirmed', 'paid', 'partial')");
+SELECT COALESCE(SUM(amount), 0) as total FROM payments p JOIN status s ON p.status_id = s.id WHERE s.name IN ('confirmed', 'paid', 'partial', 'Confirmed')
     $db->execute();
     $totalPaymentsCollected = $db->single()['total'] ?? 0;
     
-$db->query("SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount FROM payments WHERE MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE()) AND payment_status = 'pending'");
+SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount FROM payments p JOIN status s ON p.status_id = s.id WHERE MONTH(due_date) = MONTH(CURDATE()) AND YEAR(due_date) = YEAR(CURDATE()) AND s.name = 'Pending'
     $db->execute();
     $dueThisMonthResult = $db->single();
     $dueThisMonthCount = $dueThisMonthResult['count'] ?? 0;
@@ -261,11 +261,12 @@ $db->query("SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount FROM pa
     
     // NEW: Payments by status totals (SUM amounts for collected charts)
     $db->query("SELECT 
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN amount ELSE 0 END), 0) as total_paid_amount,
-        COALESCE(SUM(CASE WHEN payment_status = 'partial' THEN amount ELSE 0 END), 0) as total_partial_amount,
-        COALESCE(SUM(CASE WHEN payment_status IN ('paid', 'partial') THEN amount ELSE 0 END), 0) as total_collected
-        FROM payments 
-        WHERE date_paid IS NOT NULL AND date_paid != '0000-00-00'");
+COALESCE(SUM(CASE WHEN s.name = 'paid' THEN amount ELSE 0 END), 0) as total_paid_amount,
+        COALESCE(SUM(CASE WHEN s.name = 'partial' THEN amount ELSE 0 END), 0) as total_partial_amount,
+        COALESCE(SUM(CASE WHEN s.name IN ('paid', 'partial', 'Confirmed') THEN amount ELSE 0 END), 0) as total_collected
+        FROM payments p
+        JOIN status s ON p.status_id = s.id
+        WHERE date_paid IS NOT NULL AND date_paid != '0000-00-00'
     $db->execute();
     $paymentsByStatus = $db->single();
     

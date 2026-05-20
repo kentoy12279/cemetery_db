@@ -30,12 +30,11 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
                     cr.payer_name as record_payer_name,
                     cr.payer_contact,
                     cr.is_locked,
-                    -- Total Amount to Pay
-                    COALESCE(cr.total_amount_to_pay, {$defaultTotalDue}) as total_amount_to_pay,
+-- Total Amount (AMOUNT)\n                    COALESCE(cr.amount, {$defaultTotalDue}) as amount,
                     -- Total Paid from payments (SUM of paid/partial)
                     COALESCE(payment_stats.total_paid, 0) as total_paid,
                     -- Balance calculation
-                    GREATEST(COALESCE(cr.total_amount_to_pay, {$defaultTotalDue}) - COALESCE(payment_stats.total_paid, 0), 0) as balance,
+                    GREATEST(COALESCE(cr.amount, {$defaultTotalDue}) - COALESCE(payment_stats.total_paid, 0), 0) as balance,
                     -- Latest payment details
                     COALESCE(payment_stats.latest_status, 'unpaid') as payment_status,
                     payment_stats.payment_id,
@@ -72,7 +71,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
     // Process each payment to calculate display_status (EXACT SAME LOGIC)
     $processedPayments = [];
     foreach ($payments as $payment) {
-        $totalAmountToPay = floatval($payment['total_amount_to_pay'] ?? $defaultTotalDue);
+        $totalDue = floatval($payment['total_due'] ?? $defaultTotalDue);
         $totalPaid = floatval($payment['total_paid'] ?? 0);
         $balance = floatval($payment['balance'] ?? 0);
         
@@ -123,9 +122,9 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
             'Lot/Block' => ($payment['lot_number'] ?? '') . ($payment['block_number'] ? ' / ' . $payment['block_number'] : ''),
             'Payment Date' => !empty($payment['last_payment_date']) ? date('M j, Y', strtotime($payment['last_payment_date'])) : '',
             'OR Number' => $payment['or_number'] ?? '',
-            'Total Amount to Pay' => formatCurrency($payment['total_amount_to_pay']),
+'Amount (Total Paid)' => formatCurrency($payment['total_paid']),
+            'Total Due' => formatCurrency($payment['total_due'] ?? 0),
             'Valid Until' => !empty($payment['coverage_year']) ? $payment['coverage_year'] . ' Coverage' : '',
-            'Total Paid' => formatCurrency($payment['total_paid']),
             'Balance' => formatCurrency($payment['balance']),
             'Status' => $payment['display_status']
         ];
