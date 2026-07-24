@@ -18,6 +18,7 @@ $success = '';
 $error   = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    validateCsrfToken();
     $current  = $_POST['current_password']  ?? '';
     $newPass  = $_POST['new_password']       ?? '';
     $confirm  = $_POST['confirm_password']   ?? '';
@@ -61,7 +62,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     overflow: hidden;
 }
 .cp-header {
-    background: linear-gradient(135deg, #065f46, #0d9488);
+    background: linear-gradient(135deg, #0f766e, #0891b2);
     padding: 1.8rem; text-align: center; color: #fff;
 }
 .cp-header .icon { font-size: 2.5rem; margin-bottom: .5rem; }
@@ -69,13 +70,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 .cp-header p  { margin: 0; opacity: .8; font-size: .85rem; }
 .cp-body { padding: 2rem; }
 .form-label { font-weight: 600; font-size: .85rem; color: #374151; }
-.form-control:focus { border-color: #0d9488; box-shadow: 0 0 0 .2rem rgba(13,148,136,.2); }
-.btn-primary-staff {
-    background: #0d9488; border-color: #0d9488;
-}
-.btn-primary-staff:hover {
-    background: #0f766e; border-color: #0f766e;
-}
+.form-control:focus { border-color: #0891b2; box-shadow: 0 0 0 .2rem rgba(8,145,178,.2); }
 
 /* Password strength bar */
 .strength-bar { height: 5px; border-radius: 3px; transition: all .3s; background: #e5e7eb; margin-top: 6px; }
@@ -94,7 +89,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <div class="cp-header">
         <div class="icon">🔐</div>
         <h4>Change Password</h4>
-        <p>Update your account password</p>
+        <p>Update your staff account password</p>
     </div>
     <div class="cp-body">
 
@@ -111,6 +106,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php endif; ?>
 
         <form method="POST" id="cpForm">
+            <?= csrfTokenField() ?>
             <div class="mb-3">
                 <label class="form-label">Current Password</label>
                 <div class="input-group">
@@ -158,7 +154,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </div>
 
             <div class="d-flex gap-2">
-                <button type="submit" class="btn btn-primary-staff fw-bold flex-fill text-white">
+                <button type="submit" class="btn btn-primary fw-bold flex-fill"
+                        style="background:#0891b2;border-color:#0891b2;">
                     <i class="bi bi-shield-check me-1"></i>Update Password
                 </button>
                 <a href="profile.php" class="btn btn-outline-secondary">Cancel</a>

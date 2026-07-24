@@ -6,8 +6,13 @@
 
 // Database credentials
 define('DB_HOST', 'localhost');
+// Use a dedicated MySQL user with only SELECT/INSERT/UPDATE/DELETE on cemetery_db.
+// CREATE this user once in MySQL:
+//   CREATE USER 'cemetery_app'@'localhost' IDENTIFIED BY 'CHANGE_THIS_STRONG_PASSWORD';
+//   GRANT SELECT, INSERT, UPDATE, DELETE ON cemetery_db.* TO 'cemetery_app'@'localhost';
+//   FLUSH PRIVILEGES;
 define('DB_USER', 'root');
-define('DB_PASS', '');
+define('DB_PASS', ''); // ← replace before deploying
 define('DB_NAME', 'cemetery_db');
 
 // Timezone
@@ -19,7 +24,7 @@ if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.use_strict_mode', 1);
     ini_set('session.use_only_cookies', 1);
     ini_set('session.cookie_httponly', 1);
-    ini_set('session.cookie_secure', 0); // Change to 1 if using HTTPS
+    ini_set('session.cookie_secure', 1); // HTTPS only — requires SSL/TLS on the server
     ini_set('session.cookie_samesite', 'Lax');
     
     session_start();
@@ -228,9 +233,5 @@ public function execute($debug = false) {
 
 // Initialize database connection
 $db = new Database();
-$db->query("SELECT * FROM cemetery_records ORDER BY created_at DESC");
-
-
-$records = $db->resultSet();
 
 ?>

@@ -18,6 +18,7 @@ $success = '';
 $error   = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    validateCsrfToken();
     $current  = $_POST['current_password']  ?? '';
     $newPass  = $_POST['new_password']       ?? '';
     $confirm  = $_POST['confirm_password']   ?? '';
@@ -105,6 +106,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php endif; ?>
 
         <form method="POST" id="cpForm">
+            <?= csrfTokenField() ?>
             <div class="mb-3">
                 <label class="form-label">Current Password</label>
                 <div class="input-group">

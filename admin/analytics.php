@@ -1,2124 +1,1613 @@
 <?php
-/**
- * Admin — Analytics Dashboard (FULLY ENHANCED)
- * Cemetery Records and Payment Management System
- * Sections: Overview, Burial, Revenue, Payment, Due/Overdue, Space, Expiring, Staff, Demographic, Notifications, Trends
- */
 
-require_once __DIR__ . '/../config/database.php';
-require_once __DIR__ . '/../config/constants.php';
-require_once __DIR__ . '/../config/functions.php';
+
+require_once '../config/database.php';
+require_once '../config/functions.php';
+require_once '../config/constants.php';
 
 requireAdmin();
 
-$pageTitle       = 'Analytics Dashboard';
-$pageDescription = 'Visual insights and statistical reports about cemetery operations and payments.';
+$pageTitle       = 'Analytics';
+$pageDescription = 'Cemetery Management System — Revenue & Compliance Analytics';
+
 global $db;
 
-// ── Active section & filters ─────────────────────────────────────────────────
-$section     = sanitize($_GET['section'] ?? 'overview');
-$filterYear  = (int)($_GET['year']  ?? date('Y'));
-$filterMonth = (int)($_GET['month'] ?? 0);
+// ══════════════════════════════════════════════════════════════════════
+// LGU POLICY CONSTANTS (identical to dashboard.php / records.php)
+// ══════════════════════════════════════════════════════════════════════
+if (!defined('LGU_NICHE_5YR_YEARS'))      define('LGU_NICHE_5YR_YEARS', 5);
+if (!defined('LGU_ANNUAL_NOTIFY_YEARS'))  define('LGU_ANNUAL_NOTIFY_YEARS', 1);
+if (!defined('LGU_ANNUAL_WARNING_YEARS')) define('LGU_ANNUAL_WARNING_YEARS', 2);
+if (!defined('LGU_ANNUAL_OVERDUE_YEARS')) define('LGU_ANNUAL_OVERDUE_YEARS', 3);
 
-$validSections = ['overview','burial','revenue','payment','due_overdue','space','expiring','staff','demographic','notifications','trends'];
-if (!in_array($section, $validSections)) $section = 'overview';
+// Selectable reporting window for the trend charts (defaults to 12 months)
+$rangeMonths = isset($_GET['range']) ? max(3, min(36, (int)$_GET['range'])) : 12;
 
-$currentYear  = (int)date('Y');
-$yearOptions  = range($currentYear, max(2020, $currentYear - 6));
-$monthLabels  = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+// ══════════════════════════════════════════════════════════════════════
+// SHARED MONITORING ENGINE (identical algorithm to dashboard.php)
+// ══════════════════════════════════════════════════════════════════════
+if (!function_exists('lguComputeMonitoring')) {
+    function lguComputeMonitoring(array $rec): array {
+        $mode = $rec['payment_mode'] ?? 'niche_5yr';
+        $out = [
+            'monitoring_status' => 'active',
+            'payment_mode'       => $mode,
+            'anchor_label'       => '',
+            'anchor_date'        => '',
+            'threshold_date'     => '',
+            'days_to_threshold'  => null,
+            'years_overdue'      => 0.0,
+        ];
 
-$confirmedIn  = "('confirmed','paid')";
-$excludedPart = "('New Niche','New Floor','New Layer')";
+        if ($mode === 'annual_3yr') {
+            $anchor = $rec['annual_due_date'] ?? null;
+            $out['anchor_label'] = 'Annual Due Date';
+            $out['anchor_date']  = $anchor;
+            if (empty($anchor)) { $out['monitoring_status'] = 'active'; return $out; }
 
-// ── AJAX handler ──────────────────────────────────────────────────────────────
-if (isset($_GET['ajax']) && $_GET['ajax'] === 'chart_data') {
-    header('Content-Type: application/json');
-    $yr  = (int)($_GET['year'] ?? date('Y'));
-    $sec = sanitize($_GET['section'] ?? 'overview');
-    $out = [];
+            $dueTs = strtotime($anchor);
+            $now   = time();
+            $out['threshold_date'] = date('Y-m-d', $dueTs);
 
-    // Monthly Burials
-    $monthlyBurials = array_fill(0, 12, 0);
-    $db->query("SELECT MONTH(date_of_burial) as m, COUNT(*) as c FROM cemetery_records WHERE YEAR(date_of_burial)=:yr GROUP BY MONTH(date_of_burial)");
-    $db->bind(':yr', $yr);
-    foreach ($db->resultSet() ?: [] as $r) $monthlyBurials[(int)$r['m']-1] = (int)$r['c'];
-    $out['monthly_burials'] = $monthlyBurials;
+            if ($now < $dueTs) {
+                $out['monitoring_status'] = 'active';
+                $out['days_to_threshold'] = (int)ceil(($dueTs - $now) / 86400);
+            } else {
+                $daysOverdue  = (int)floor(($now - $dueTs) / 86400);
+                $yearsOverdue = $daysOverdue / 365.25;
+                $out['years_overdue'] = $yearsOverdue;
 
-    // Monthly Revenue
-    $monthlyRevenue = array_fill(0, 12, 0);
-    $db->query("SELECT MONTH(date_paid) as m, COALESCE(SUM(amount),0) as t FROM payments WHERE YEAR(date_paid)=:yr AND status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} GROUP BY MONTH(date_paid)");
-    $db->bind(':yr', $yr);
-    foreach ($db->resultSet() ?: [] as $r) $monthlyRevenue[(int)$r['m']-1] = floatval($r['t']);
-    $out['monthly_revenue'] = $monthlyRevenue;
+                if ($yearsOverdue < LGU_ANNUAL_NOTIFY_YEARS)      $out['monitoring_status'] = 'notification';
+                elseif ($yearsOverdue < LGU_ANNUAL_WARNING_YEARS) $out['monitoring_status'] = 'warning';
+                elseif ($yearsOverdue < LGU_ANNUAL_OVERDUE_YEARS) $out['monitoring_status'] = 'overdue';
+                else                                                $out['monitoring_status'] = 'delinquent';
+            }
+        } else {
+            $anchor    = $rec['burial_date'] ?? null;
+            $nicheDue  = floatval($rec['niche_due'] ?? 0);
+            $nichePaid = floatval($rec['total_paid'] ?? 0);
 
-    // Payment Status Pie
-    $db->query("SELECT
-        COUNT(CASE WHEN COALESCE(ps.paid,0)>0 AND GREATEST(0,COALESCE(cr.total_due,0)-COALESCE(ps.paid,0))=0 THEN 1 END) as confirmed,
-        COUNT(CASE WHEN COALESCE(ps.paid,0)>0 AND GREATEST(0,COALESCE(cr.total_due,0)-COALESCE(ps.paid,0))>0 THEN 1 END) as partial,
-        COUNT(CASE WHEN COALESCE(ps.paid,0)=0 THEN 1 END) as unpaid_c
-        FROM cemetery_records cr LEFT JOIN (SELECT record_id, SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id");
-    $pieStat = $db->single() ?: [];
-    $out['pie_paid']    = (int)($pieStat['confirmed'] ?? 0);
-    $out['pie_partial'] = (int)($pieStat['partial']   ?? 0);
-    $out['pie_unpaid']  = (int)($pieStat['unpaid_c']  ?? 0);
+            $out['anchor_label'] = 'Burial Date';
+            $out['anchor_date']  = $anchor;
 
-    // Revenue by Type
-    $db->query("SELECT particulars, COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} GROUP BY particulars ORDER BY t DESC LIMIT 10");
-    $typeL=[]; $typeA=[];
-    foreach ($db->resultSet() ?: [] as $r) { $typeL[]=$r['particulars']; $typeA[]=floatval($r['t']); }
-    $out['type_labels']  = $typeL;
-    $out['type_amounts'] = $typeA;
-
-    // Cemetery Sections
-    $db->query("SELECT section_name, COALESCE(total_slots,0) as total, COALESCE(used_slots,0) as used, GREATEST(0,COALESCE(total_slots,0)-COALESCE(used_slots,0)) as avail FROM cemetery_sections ORDER BY section_name");
-    $sL=[]; $sU=[]; $sA=[];
-    foreach ($db->resultSet() ?: [] as $r) { $sL[]=$r['section_name']; $sU[]=(int)$r['used']; $sA[]=(int)$r['avail']; }
-    $out['section_labels'] = $sL; $out['section_used'] = $sU; $out['section_avail'] = $sA;
-
-    // Burial by grave type
-    $db->query("SELECT COALESCE(grave_type,'Unknown') as label, COUNT(*) as c FROM cemetery_records GROUP BY grave_type ORDER BY c DESC");
-    $btL=[]; $btC=[];
-    foreach ($db->resultSet() ?: [] as $r) { $btL[]=$r['label']; $btC[]=(int)$r['c']; }
-    $out['burial_type_labels'] = $btL; $out['burial_type_counts'] = $btC;
-
-    // Burial by block
-    $db->query("SELECT COALESCE(block,'Unknown') as blk, COUNT(*) as c FROM cemetery_records GROUP BY block ORDER BY c DESC LIMIT 10");
-    $blkL=[]; $blkC=[];
-    foreach ($db->resultSet() ?: [] as $r) { $blkL[]=$r['blk']; $blkC[]=(int)$r['c']; }
-    $out['burial_block_labels'] = $blkL; $out['burial_block_counts'] = $blkC;
-
-    // Yearly burial trend
-    $db->query("SELECT YEAR(date_of_burial) as yr, COUNT(*) as c FROM cemetery_records WHERE date_of_burial IS NOT NULL AND YEAR(date_of_burial)>=:sy GROUP BY yr ORDER BY yr");
-    $db->bind(':sy', $currentYear-6);
-    $byL=[]; $byC=[];
-    foreach ($db->resultSet() ?: [] as $r) { $byL[]=$r['yr']; $byC[]=(int)$r['c']; }
-    $out['burial_yearly_labels'] = $byL; $out['burial_yearly_counts'] = $byC;
-
-    // Quarterly Revenue
-    $quarterlyRevenue=[0,0,0,0];
-    $db->query("SELECT QUARTER(date_paid) as q, COALESCE(SUM(amount),0) as t FROM payments WHERE YEAR(date_paid)=:yr AND status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} GROUP BY QUARTER(date_paid)");
-    $db->bind(':yr', $yr);
-    foreach ($db->resultSet() ?: [] as $r) $quarterlyRevenue[(int)$r['q']-1]=floatval($r['t']);
-    $out['quarterly_revenue'] = $quarterlyRevenue;
-
-    // YoY Revenue
-    $db->query("SELECT YEAR(date_paid) as yr, COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} AND YEAR(date_paid)>=:sy GROUP BY yr ORDER BY yr");
-    $db->bind(':sy', $currentYear-5);
-    $yoyL=[]; $yoyA=[];
-    foreach ($db->resultSet() ?: [] as $r) { $yoyL[]=$r['yr']; $yoyA[]=floatval($r['t']); }
-    $out['yoy_labels'] = $yoyL; $out['yoy_amounts'] = $yoyA;
-
-    // Payment by Day of Week
-    $paymentByDay = array_fill(0,7,0);
-    $db->query("SELECT DAYOFWEEK(date_paid) as dow, COUNT(*) as c FROM payments WHERE status IN {$confirmedIn} GROUP BY DAYOFWEEK(date_paid)");
-    foreach ($db->resultSet() ?: [] as $r) $paymentByDay[((int)$r['dow']-1)%7]=(int)$r['c'];
-    $out['payment_by_day'] = $paymentByDay;
-
-    // Daily payment trend (last 30 days)
-    $db->query("SELECT DATE(date_paid) as d, COALESCE(SUM(amount),0) as t, COUNT(*) as c FROM payments WHERE date_paid>=CURDATE()-INTERVAL 30 DAY AND status IN {$confirmedIn} GROUP BY DATE(date_paid) ORDER BY d");
-    $ptD=[]; $ptT=[];
-    foreach ($db->resultSet() ?: [] as $r) { $ptD[]=date('M j',strtotime($r['d'])); $ptT[]=floatval($r['t']); }
-    $out['payment_trend_dates']  = $ptD;
-    $out['payment_trend_totals'] = $ptT;
-
-    // Avg payment
-    $db->query("SELECT AVG(amount) as avg FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart}");
-    $out['avg_payment'] = floatval($db->single()['avg'] ?? 0);
-
-    // Staff performance
-    $db->query("SELECT u.email as name, COUNT(DISTINCT cr.id) as records_added, COUNT(DISTINCT p.id) as payments_processed, COALESCE(SUM(p.amount),0) as total_collected FROM users u LEFT JOIN cemetery_records cr ON cr.created_by=u.id AND YEAR(cr.created_at)=:yr LEFT JOIN payments p ON p.processed_by=u.id AND YEAR(p.date_paid)=:yr2 AND p.status IN {$confirmedIn} WHERE u.role='staff' AND u.status='approved' GROUP BY u.id,u.email ORDER BY total_collected DESC");
-    $db->bind(':yr', $yr); $db->bind(':yr2', $yr);
-    $staffNames=[]; $staffRec=[]; $staffRev=[];
-    foreach ($db->resultSet() ?: [] as $s) { $staffNames[]=$s['name']; $staffRec[]=(int)$s['records_added']; $staffRev[]=floatval($s['total_collected']); }
-    $out['staff_names']   = $staffNames;
-    $out['staff_records'] = $staffRec;
-    $out['staff_revenue'] = $staffRev;
-
-    // Gender
-    $out['gender_labels']=[]; $out['gender_counts']=[];
-    try {
-        $db->query("SELECT COALESCE(gender,'Unknown') as g, COUNT(*) as c FROM cemetery_records GROUP BY gender ORDER BY c DESC");
-        foreach ($db->resultSet() ?: [] as $r) { $out['gender_labels'][]=$r['g']; $out['gender_counts'][]=(int)$r['c']; }
-    } catch(Exception $e) {}
-
-    // Overdue counts
-    $db->query("SELECT COUNT(*) as c FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id WHERE COALESCE(ps.paid,0)<COALESCE(cr.total_due,0) AND cr.date_of_burial < DATE_SUB(NOW(), INTERVAL 1 YEAR)");
-    $out['overdue_count'] = (int)($db->single()['c'] ?? 0);
-
-    // Due this month
-    $db->query("SELECT COUNT(*) as c FROM payments WHERE status='pending' AND MONTH(date_paid)=MONTH(CURDATE()) AND YEAR(date_paid)=YEAR(CURDATE())");
-    $out['due_this_month'] = (int)($db->single()['c'] ?? 0);
-
-    // Notifications sent
-    $db->query("SELECT COUNT(*) as c FROM notifications WHERE YEAR(created_at)=:yr");
-    $db->bind(':yr', $yr);
-    $out['notifications_sent'] = (int)($db->single()['c'] ?? 0);
-
-    $db->query("SELECT COUNT(*) as c FROM notifications WHERE is_read=0");
-    $out['unread_notifications'] = (int)($db->single()['c'] ?? 0);
-
-    // KPI totals
-    $db->query("SELECT COUNT(*) as c FROM cemetery_records");
-    $out['total_burials'] = (int)($db->single()['c'] ?? 0);
-
-    $db->query("SELECT COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart}");
-    $out['total_revenue'] = floatval($db->single()['t'] ?? 0);
-
-    // Total Excluded
-    $db->query("SELECT COALESCE(SUM(amount),0) as excluded FROM payments WHERE status NOT IN ('pending','rejected','cancelled','failed') AND particulars IN ('New Niche','New Floor','New Layer')");
-    $out['total_excluded'] = floatval($db->single()['excluded'] ?? 0);
-
-    $db->query("SELECT COUNT(*) as c FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id WHERE COALESCE(ps.paid,0)=0");
-    $out['unpaid_clients'] = (int)($db->single()['c'] ?? 0);
-
-    $db->query("SELECT COALESCE(SUM(total_slots),0) as ts, COALESCE(SUM(used_slots),0) as us FROM cemetery_sections");
-    $sp=$db->single() ?: [];
-    $out['available_slots'] = max(0,(int)($sp['ts']??0)-(int)($sp['us']??0));
-    $out['total_slots']     = (int)($sp['ts']??0);
-    $out['used_slots']      = (int)($sp['us']??0);
-
-    echo json_encode($out); exit;
+            if ($nicheDue > 0 && $nichePaid >= $nicheDue) {
+                $out['monitoring_status'] = 'paid';
+                return $out;
+            }
+            if ($nichePaid > 0) {
+                $out['monitoring_status'] = 'active';
+                return $out;
+            }
+            if (empty($anchor)) {
+                $out['monitoring_status'] = 'active';
+            } else {
+                $thresholdTs   = strtotime('+' . LGU_NICHE_5YR_YEARS . ' years', strtotime($anchor));
+                $now           = time();
+                $daysRemaining = (int)ceil(($thresholdTs - $now) / 86400);
+                $out['threshold_date']    = date('Y-m-d', $thresholdTs);
+                $out['days_to_threshold'] = $daysRemaining;
+                $out['monitoring_status'] = $daysRemaining > 0 ? 'active' : 'delinquent';
+            }
+        }
+        return $out;
+    }
 }
 
-// ════════════════════════════════════════════════════════════
-//  PAGE LOAD — KPI CARDS
-// ════════════════════════════════════════════════════════════
-$db->query("SELECT COUNT(*) as c FROM cemetery_records");
-$totalBurials = (int)($db->single()['c'] ?? 0);
+// ══════════════════════════════════════════════════════════════════════
+// HELPER FUNCTIONS
+// ══════════════════════════════════════════════════════════════════════
+function safeQuery($db, string $sql, array $binds = []): array {
+    try {
+        $db->query($sql);
+        foreach ($binds as $k => $v) $db->bind($k, $v);
+        return $db->resultSet() ?: [];
+    } catch (\Throwable $e) { return []; }
+}
 
-$db->query("SELECT COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart}");
-$totalRevenue = floatval($db->single()['t'] ?? 0);
+function safeScalar($db, string $sql, array $binds = [], $default = 0) {
+    try {
+        $db->query($sql);
+        foreach ($binds as $k => $v) $db->bind($k, $v);
+        $r = $db->single();
+        return $r ? array_values($r)[0] : $default;
+    } catch (\Throwable $e) { return $default; }
+}
 
-// Total Excluded (New Niche, New Floor, New Layer)
-$db->query("SELECT COALESCE(SUM(amount),0) as excluded FROM payments WHERE status NOT IN ('pending','rejected','cancelled','failed') AND particulars IN ('New Niche','New Floor','New Layer')");
-$totalExcluded = floatval($db->single()['excluded'] ?? 0);
+// ══════════════════════════════════════════════════════════════════════
+// ADMIN USER INFO
+// ══════════════════════════════════════════════════════════════════════
+$adminName  = $_SESSION['user_name']  ?? $_SESSION['user_email'] ?? 'Administrator';
+$adminFirst = explode(' ', $adminName)[0];
 
-$db->query("SELECT COUNT(*) as c FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id WHERE COALESCE(ps.paid,0)=0");
-$unpaidClients = (int)($db->single()['c'] ?? 0);
+// ══════════════════════════════════════════════════════════════════════
+// CORE SCOPE COUNTS (mirrors dashboard.php)
+// ══════════════════════════════════════════════════════════════════════
+$totalActive = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM cemetery_records
+     WHERE is_locked = 0 AND is_delinquent = 0 AND UPPER(TRIM(status)) <> 'DELINQUENT'");
 
-$db->query("SELECT COALESCE(SUM(total_slots),0) as ts, COALESCE(SUM(used_slots),0) as us FROM cemetery_sections");
-$spaceRow = $db->single() ?: [];
-$totalSlots     = (int)($spaceRow['ts'] ?? 0);
-$usedSlots      = (int)($spaceRow['us'] ?? 0);
-$availableSlots = max(0, $totalSlots - $usedSlots);
+$totalArchived = (int)safeScalar($db, "SELECT COUNT(*) FROM cemetery_records WHERE is_locked = 1");
 
-// Monthly Burials
-$monthlyBurials = array_fill(0, 12, 0);
-$db->query("SELECT MONTH(date_of_burial) as m, COUNT(*) as c FROM cemetery_records WHERE YEAR(date_of_burial)=:yr GROUP BY MONTH(date_of_burial)");
-$db->bind(':yr', $filterYear);
-foreach ($db->resultSet() ?: [] as $r) $monthlyBurials[(int)$r['m']-1] = (int)$r['c'];
+$delinquentCount = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM cemetery_records
+     WHERE (is_delinquent = 1 OR UPPER(TRIM(status)) = 'DELINQUENT') AND is_locked = 0");
 
-// Monthly Revenue
-$monthlyRevenue = array_fill(0, 12, 0);
-$db->query("SELECT MONTH(date_paid) as m, COALESCE(SUM(amount),0) as t FROM payments WHERE YEAR(date_paid)=:yr AND status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} GROUP BY MONTH(date_paid)");
-$db->bind(':yr', $filterYear);
-foreach ($db->resultSet() ?: [] as $r) $monthlyRevenue[(int)$r['m']-1] = floatval($r['t']);
+$totalRecords = (int)safeScalar($db, "SELECT COUNT(*) FROM cemetery_records");
 
-// Payment Status Pie
-$db->query("SELECT
-    COUNT(CASE WHEN COALESCE(ps.paid,0)>0 AND GREATEST(0,COALESCE(cr.total_due,0)-COALESCE(ps.paid,0))=0 THEN 1 END) as confirmed,
-    COUNT(CASE WHEN COALESCE(ps.paid,0)>0 AND GREATEST(0,COALESCE(cr.total_due,0)-COALESCE(ps.paid,0))>0 THEN 1 END) as partial,
-    COUNT(CASE WHEN COALESCE(ps.paid,0)=0 THEN 1 END) as unpaid_c
-    FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id");
-$pieStat    = $db->single() ?: [];
-$piePaid    = (int)($pieStat['confirmed'] ?? 0);
-$piePartial = (int)($pieStat['partial']   ?? 0);
-$pieUnpaid  = (int)($pieStat['unpaid_c']  ?? 0);
+$totalRevenue = (float)safeScalar($db,
+    "SELECT COALESCE(SUM(amount),0) FROM payments WHERE LOWER(TRIM(status))='confirmed'", [], 0);
 
-// Revenue by Type
-$db->query("SELECT particulars, COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} GROUP BY particulars ORDER BY t DESC LIMIT 10");
-$typeLabels=[]; $typeAmounts=[];
-foreach ($db->resultSet() ?: [] as $r) { $typeLabels[]=$r['particulars']; $typeAmounts[]=floatval($r['t']); }
+$totalDue  = (float)safeScalar($db,
+    "SELECT COALESCE(SUM(COALESCE(total_due,0) + COALESCE(maintenance_due,0) + COALESCE(exhume_due,0)),0)
+     FROM cemetery_records
+     WHERE is_locked = 0 AND is_delinquent = 0 AND UPPER(TRIM(status)) <> 'DELINQUENT'", [], 0);
+$totalPaid = (float)safeScalar($db,
+    "SELECT COALESCE(SUM(p.amount),0) FROM payments p
+     JOIN cemetery_records cr ON cr.id = p.record_id
+     WHERE LOWER(TRIM(p.status))='confirmed'
+       AND cr.is_locked = 0 AND cr.is_delinquent = 0 AND UPPER(TRIM(cr.status)) <> 'DELINQUENT'", [], 0);
+$totalOutstanding = max(0, $totalDue - $totalPaid);
+$collPct = $totalDue > 0 ? round(($totalPaid / $totalDue) * 100) : 0;
 
-// Cemetery Sections
-$db->query("SELECT section_name, COALESCE(total_slots,0) as total, COALESCE(used_slots,0) as used, GREATEST(0,COALESCE(total_slots,0)-COALESCE(used_slots,0)) as avail FROM cemetery_sections ORDER BY section_name");
-$sectionLabels=[]; $sectionUsed=[]; $sectionAvail=[];
-foreach ($db->resultSet() ?: [] as $r) { $sectionLabels[]=$r['section_name']; $sectionUsed[]=(int)$r['used']; $sectionAvail[]=(int)$r['avail']; }
+// ══════════════════════════════════════════════════════════════════════
+// MONITORING STATUS COUNTS — same engine + same scope as dashboard.php
+// ══════════════════════════════════════════════════════════════════════
+$allForMonitoring = safeQuery($db,
+    "SELECT cr.id, cr.payment_mode, cr.burial_date, cr.annual_due_date,
+            COALESCE(cr.total_due, 0) AS niche_due,
+            COALESCE((
+                SELECT SUM(p.amount) FROM payments p
+                WHERE p.record_id = cr.id AND LOWER(TRIM(p.particulars)) = 'new niche'
+                  AND LOWER(TRIM(p.status)) = 'confirmed'
+            ), 0) AS total_paid
+     FROM cemetery_records cr
+     WHERE cr.is_locked = 0 AND cr.is_delinquent = 0 AND UPPER(TRIM(cr.status)) <> 'DELINQUENT'");
 
-// Top Unpaid
-$db->query("SELECT cr.id, cr.record_code, cr.deceased_name, cr.payer_name, cr.block, cr.lot, cr.date_of_burial, COALESCE(cr.total_due,0) as total_due, COALESCE(ps.paid,0) as total_paid, GREATEST(0,COALESCE(cr.total_due,0)-COALESCE(ps.paid,0)) as balance FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id HAVING balance>0 ORDER BY balance DESC LIMIT 15");
-$topUnpaid = $db->resultSet() ?: [];
+$monCounts = ['active' => 0, 'notification' => 0, 'warning' => 0, 'overdue' => 0, 'delinquent_pending' => 0];
+foreach ($allForMonitoring as $row) {
+    $m = lguComputeMonitoring($row);
+    switch ($m['monitoring_status']) {
+        case 'notification': $monCounts['notification']++; break;
+        case 'warning':       $monCounts['warning']++; break;
+        case 'overdue':       $monCounts['overdue']++; break;
+        case 'delinquent':    $monCounts['delinquent_pending']++; break;
+        default:              $monCounts['active']++; // active or paid
+    }
+}
 
-// Recent Payments
-$db->query("SELECT p.id, p.or_number, p.payer_name, p.amount, p.particulars, p.date_paid, p.status, cr.record_code, cr.deceased_name, cr.block, cr.lot FROM payments p JOIN cemetery_records cr ON p.record_id=cr.id WHERE p.status IN {$confirmedIn} ORDER BY p.date_paid DESC,p.id DESC LIMIT 12");
-$recentPayments = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Monthly Revenue (selectable range, default 12 months)
+// ══════════════════════════════════════════════════════════════════════
+$monthlyRevenue = safeQuery($db,
+    "SELECT DATE_FORMAT(date_paid, '%Y-%m') AS mon, SUM(amount) AS total
+     FROM payments
+     WHERE LOWER(TRIM(status))='confirmed'
+       AND date_paid >= DATE_SUB(CURDATE(), INTERVAL :rng MONTH)
+     GROUP BY mon ORDER BY mon ASC", [':rng' => $rangeMonths]);
 
-// Burial Analytics
-$db->query("SELECT COALESCE(grave_type,'Unknown') as label, COUNT(*) as c FROM cemetery_records GROUP BY grave_type ORDER BY c DESC");
-$burialByType = $db->resultSet() ?: [];
-$db->query("SELECT YEAR(date_of_burial) as yr, COUNT(*) as c FROM cemetery_records WHERE date_of_burial IS NOT NULL AND YEAR(date_of_burial)>=:sy GROUP BY yr ORDER BY yr");
-$db->bind(':sy', $currentYear-6);
-$burialYearly = $db->resultSet() ?: [];
-$db->query("SELECT COALESCE(block,'Unknown') as blk, COUNT(*) as c FROM cemetery_records GROUP BY block ORDER BY c DESC LIMIT 10");
-$burialBySection = $db->resultSet() ?: [];
-$db->query("SELECT MONTH(created_at) as m, COUNT(*) as c FROM cemetery_records WHERE YEAR(created_at)=:yr GROUP BY MONTH(created_at)");
-$db->bind(':yr', $filterYear);
-$monthlyRecords = array_fill(0,12,0);
-foreach ($db->resultSet() ?: [] as $r) $monthlyRecords[(int)$r['m']-1]=(int)$r['c'];
-$db->query("SELECT COUNT(*) as c FROM cemetery_records WHERE grave_type LIKE '%exhume%' OR grave_type LIKE '%exhumation%'");
-$exhumeTotal = (int)($db->single()['c'] ?? 0);
+$chartMonths  = [];
+$chartRevenue = [];
+for ($i = $rangeMonths - 1; $i >= 0; $i--) {
+    $key = date('Y-m', strtotime("-$i months"));
+    $chartMonths[]      = date('M Y', strtotime("-$i months"));
+    $chartRevenue[$key] = 0;
+}
+foreach ($monthlyRevenue as $row) {
+    if (isset($chartRevenue[$row['mon']])) $chartRevenue[$row['mon']] = floatval($row['total']);
+}
+$chartRevenueValues = array_values($chartRevenue);
 
-// Revenue Analytics
-$quarterlyRevenue=[0,0,0,0];
-$db->query("SELECT QUARTER(date_paid) as q, COALESCE(SUM(amount),0) as t FROM payments WHERE YEAR(date_paid)=:yr AND status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} GROUP BY QUARTER(date_paid)");
-$db->bind(':yr', $filterYear);
-foreach ($db->resultSet() ?: [] as $r) $quarterlyRevenue[(int)$r['q']-1]=floatval($r['t']);
-$db->query("SELECT YEAR(date_paid) as yr, COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} AND YEAR(date_paid)>=:sy GROUP BY yr ORDER BY yr");
-$db->bind(':sy', $currentYear-5);
-$revenueGrowth = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Total Collection Per Year (range derived from actual
+// records — starts at the earliest confirmed payment year, padded to a
+// minimum of 5 years and capped at 15 so the chart stays readable)
+// ══════════════════════════════════════════════════════════════════════
+$earliestPaymentYear = (int)safeScalar($db,
+    "SELECT MIN(YEAR(date_paid)) FROM payments WHERE LOWER(TRIM(status))='confirmed'", [], 0);
+$currentYearNow = (int)date('Y');
+if ($earliestPaymentYear <= 0) $earliestPaymentYear = $currentYearNow;
 
-// Monthly fee breakdown
-$db->query("SELECT particulars, MONTH(date_paid) as m, COALESCE(SUM(amount),0) as t FROM payments WHERE YEAR(date_paid)=:yr AND status IN {$confirmedIn} GROUP BY particulars,MONTH(date_paid)");
-$db->bind(':yr', $filterYear);
-$feeBreakdown=[];
-foreach ($db->resultSet() ?: [] as $r) $feeBreakdown[$r['particulars']][(int)$r['m']-1]=floatval($r['t']);
+$yearSpan = $currentYearNow - $earliestPaymentYear + 1;
+if ($yearSpan < 5)  { $earliestPaymentYear = $currentYearNow - 4;  }
+if ($yearSpan > 15) { $earliestPaymentYear = $currentYearNow - 14; }
 
-// Payment Analytics
-$paymentByDay = array_fill(0,7,0);
-$db->query("SELECT DAYOFWEEK(date_paid) as dow, COUNT(*) as c FROM payments WHERE status IN {$confirmedIn} GROUP BY DAYOFWEEK(date_paid)");
-foreach ($db->resultSet() ?: [] as $r) $paymentByDay[((int)$r['dow']-1)%7]=(int)$r['c'];
-$db->query("SELECT DATE(date_paid) as d, COALESCE(SUM(amount),0) as t, COUNT(*) as c FROM payments WHERE date_paid>=CURDATE()-INTERVAL 30 DAY AND status IN {$confirmedIn} GROUP BY DATE(date_paid) ORDER BY d");
-$paymentTrend = $db->resultSet() ?: [];
-$db->query("SELECT AVG(amount) as avg FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart}");
-$avgPayment = floatval($db->single()['avg'] ?? 0);
+$yearlyCollectionRaw = safeQuery($db,
+    "SELECT YEAR(date_paid) AS yr, COALESCE(SUM(amount),0) AS total
+     FROM payments
+     WHERE LOWER(TRIM(status))='confirmed'
+       AND YEAR(date_paid) >= :startYear
+     GROUP BY yr ORDER BY yr ASC", [':startYear' => $earliestPaymentYear]);
 
-// Due / Overdue Analytics
-$db->query("SELECT COUNT(*) as c FROM payments WHERE status='pending' AND MONTH(date_paid)=MONTH(CURDATE()) AND YEAR(date_paid)=YEAR(CURDATE())");
-$dueThisMonth = (int)($db->single()['c'] ?? 0);
-$db->query("SELECT COUNT(*) as c FROM payments WHERE status='pending' AND YEARWEEK(date_paid,1)=YEARWEEK(CURDATE(),1)");
-$dueThisWeek = (int)($db->single()['c'] ?? 0);
-$db->query("SELECT COUNT(*) as c FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id WHERE COALESCE(ps.paid,0)<COALESCE(cr.total_due,0) AND cr.date_of_burial < DATE_SUB(NOW(), INTERVAL 1 YEAR)");
-$overdueCount = (int)($db->single()['c'] ?? 0);
-$db->query("SELECT AVG(DATEDIFF(CURDATE(),date_of_burial)) as avg FROM cemetery_records WHERE date_of_burial IS NOT NULL");
-$avgDelayDays = (int)($db->single()['avg'] ?? 0);
+$yearlyLabels = [];
+$yearlyValues = [];
+for ($yr = $earliestPaymentYear; $yr <= $currentYearNow; $yr++) {
+    $yearlyLabels[] = (string)$yr;
+    $yearlyValues[$yr] = 0;
+}
+foreach ($yearlyCollectionRaw as $row) {
+    if (isset($yearlyValues[(int)$row['yr']])) $yearlyValues[(int)$row['yr']] = floatval($row['total']);
+}
+$yearlyCollectionValues = array_values($yearlyValues);
 
-// Frequent late payers
-$db->query("SELECT payer_name, COUNT(*) as late_count, MAX(date_paid) as last_payment FROM payments WHERE status='pending' AND date_paid < CURDATE() GROUP BY payer_name ORDER BY late_count DESC LIMIT 8");
-$latePayers = $db->resultSet() ?: [];
+$currentYearTotal = $yearlyValues[$currentYearNow] ?? 0;
+$prevYearTotal    = $yearlyValues[$currentYearNow - 1] ?? 0;
+$yoyGrowth = $prevYearTotal > 0
+    ? round((($currentYearTotal - $prevYearTotal) / $prevYearTotal) * 100, 1)
+    : ($currentYearTotal > 0 ? 100 : 0);
 
-// Overdue by month
-$db->query("SELECT MONTH(date_of_burial) as m, COUNT(*) as c FROM cemetery_records cr LEFT JOIN (SELECT record_id,SUM(amount) as paid FROM payments WHERE status IN {$confirmedIn} GROUP BY record_id) ps ON cr.id=ps.record_id WHERE YEAR(date_of_burial)=:yr AND COALESCE(ps.paid,0)<COALESCE(cr.total_due,0) GROUP BY MONTH(date_of_burial)");
-$db->bind(':yr', $filterYear);
-$overdueByMonth=array_fill(0,12,0);
-foreach ($db->resultSet() ?: [] as $r) $overdueByMonth[(int)$r['m']-1]=(int)$r['c'];
+$bestYear  = 0;
+$bestYearTotal = 0;
+foreach ($yearlyValues as $yr => $val) {
+    if ($val > $bestYearTotal) { $bestYearTotal = $val; $bestYear = $yr; }
+}
 
-// Staff Performance
-$db->query("SELECT u.email as name, u.email, COUNT(DISTINCT cr.id) as records_added, COUNT(DISTINCT p.id) as payments_processed, COALESCE(SUM(p.amount),0) as total_collected FROM users u LEFT JOIN cemetery_records cr ON cr.created_by=u.id AND YEAR(cr.created_at)=:yr LEFT JOIN payments p ON p.processed_by=u.id AND YEAR(p.date_paid)=:yr2 AND p.status IN {$confirmedIn} WHERE u.role='staff' AND u.status='approved' GROUP BY u.id,u.email ORDER BY total_collected DESC");
-$db->bind(':yr', $filterYear); $db->bind(':yr2', $filterYear);
-$staffPerf = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Revenue by Particulars (pie)
+// ══════════════════════════════════════════════════════════════════════
+$revenueByType = safeQuery($db,
+    "SELECT particulars, COALESCE(SUM(amount),0) AS total
+     FROM payments WHERE LOWER(TRIM(status))='confirmed'
+     GROUP BY particulars ORDER BY total DESC");
 
-// Recent Activity Logs
-$db->query("SELECT cr.record_code, cr.deceased_name, cr.created_at, u.email as added_by FROM cemetery_records cr LEFT JOIN users u ON cr.created_by=u.id ORDER BY cr.created_at DESC LIMIT 8");
-$recentRecords = $db->resultSet() ?: [];
-$db->query("SELECT p.or_number, p.payer_name, p.amount, p.particulars, p.date_paid, u.email as processed_by FROM payments p LEFT JOIN users u ON p.processed_by=u.id WHERE p.status IN {$confirmedIn} ORDER BY p.date_paid DESC LIMIT 8");
-$recentPaidPayments = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Records added per month (selectable range)
+// ══════════════════════════════════════════════════════════════════════
+$recordsPerMonth = safeQuery($db,
+    "SELECT DATE_FORMAT(created_at, '%Y-%m') AS mon, COUNT(*) AS cnt
+     FROM cemetery_records
+     WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL :rng MONTH)
+     GROUP BY mon ORDER BY mon ASC", [':rng' => $rangeMonths]);
 
-// Expiring Records
-$db->query("SELECT cr.id, cr.record_code, cr.deceased_name, cr.payer_name, cr.payer_contact, cr.block, cr.lot, MAX(p.coverage_year) as last_coverage FROM cemetery_records cr LEFT JOIN payments p ON cr.id=p.record_id AND p.status IN {$confirmedIn} GROUP BY cr.id,cr.record_code,cr.deceased_name,cr.payer_name,cr.payer_contact,cr.block,cr.lot HAVING last_coverage IS NOT NULL AND last_coverage<=YEAR(CURDATE())+1 ORDER BY last_coverage ASC LIMIT 20");
-$expiringRecords = $db->resultSet() ?: [];
+$chartRecordMap = [];
+foreach ($recordsPerMonth as $row) $chartRecordMap[$row['mon']] = (int)$row['cnt'];
+$chartRecordValues = [];
+foreach (array_keys($chartRevenue) as $key) $chartRecordValues[] = $chartRecordMap[$key] ?? 0;
 
-// Notifications Analytics
-$db->query("SELECT COUNT(*) as c FROM notifications WHERE YEAR(created_at)=:yr");
-$db->bind(':yr', $filterYear);
-$totalNotifSent = (int)($db->single()['c'] ?? 0);
-$db->query("SELECT COUNT(*) as c FROM notifications WHERE is_read=0");
-$unreadNotifs = (int)($db->single()['c'] ?? 0);
-$db->query("SELECT COUNT(*) as c FROM notifications WHERE is_read=1 AND YEAR(created_at)=:yr");
-$db->bind(':yr', $filterYear);
-$readNotifs = (int)($db->single()['c'] ?? 0);
-$responseRate = $totalNotifSent > 0 ? round(($readNotifs / $totalNotifSent) * 100, 1) : 0;
-$db->query("SELECT MONTH(created_at) as m, COUNT(*) as c FROM notifications WHERE YEAR(created_at)=:yr GROUP BY MONTH(created_at)");
-$db->bind(':yr', $filterYear);
-$notifByMonth=array_fill(0,12,0);
-foreach ($db->resultSet() ?: [] as $r) $notifByMonth[(int)$r['m']-1]=(int)$r['c'];
-$db->query("SELECT type, COUNT(*) as c FROM notifications WHERE YEAR(created_at)=:yr GROUP BY type ORDER BY c DESC LIMIT 8");
-$db->bind(':yr', $filterYear);
-$notifByType = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Grave Type breakdown
+// ══════════════════════════════════════════════════════════════════════
+$graveTypes = safeQuery($db,
+    "SELECT
+        CASE WHEN (layer IS NOT NULL AND layer > 0) THEN 'Layer' ELSE 'Floor' END AS grave_type,
+        COUNT(*) AS cnt
+     FROM cemetery_records WHERE is_locked=0
+     GROUP BY grave_type");
 
-// Trends (multi-year comparisons)
-$db->query("SELECT YEAR(date_of_burial) as yr, COUNT(*) as c FROM cemetery_records WHERE date_of_burial IS NOT NULL AND YEAR(date_of_burial)>=:sy GROUP BY yr ORDER BY yr");
-$db->bind(':sy', $currentYear-5);
-$trendBurials = $db->resultSet() ?: [];
-$db->query("SELECT YEAR(date_paid) as yr, COALESCE(SUM(amount),0) as t FROM payments WHERE status IN {$confirmedIn} AND particulars NOT IN {$excludedPart} AND YEAR(date_paid)>=:sy GROUP BY yr ORDER BY yr");
-$db->bind(':sy', $currentYear-5);
-$trendRevenue = $db->resultSet() ?: [];
-$query = "SELECT YEAR(created_at) AS year, COUNT(*) AS total 
-          FROM cemetery_records 
-          GROUP BY YEAR(created_at)
-          ORDER BY year ASC";$trendUtilization = $db->resultSet() ?: [];
+// ══════════════════════════════════════════════════════════════════════
+// CHART DATA: Payments by type trend
+// ══════════════════════════════════════════════════════════════════════
+$paymentTypeTrend = [];
+$typesForTrend    = ['New Niche', 'Maintenance Fee', 'Exhume'];
+foreach ($typesForTrend as $ptype) {
+    $rows = safeQuery($db,
+        "SELECT DATE_FORMAT(date_paid, '%Y-%m') AS mon, COALESCE(SUM(amount),0) AS total
+         FROM payments
+         WHERE LOWER(TRIM(status))='confirmed' AND particulars=:pt
+           AND date_paid >= DATE_SUB(CURDATE(), INTERVAL :rng MONTH)
+         GROUP BY mon ORDER BY mon ASC",
+        [':pt' => $ptype, ':rng' => $rangeMonths]);
+    $map    = array_column($rows, 'total', 'mon');
+    $values = [];
+    foreach (array_keys($chartRevenue) as $key) $values[] = floatval($map[$key] ?? 0);
+    $paymentTypeTrend[$ptype] = $values;
+}
 
-// Demographic
-$byGender=[];
-try {
-    $db->query("SELECT COALESCE(gender,'Unknown') as g, COUNT(*) as c FROM cemetery_records GROUP BY gender ORDER BY c DESC");
-    $byGender = $db->resultSet() ?: [];
-} catch(Exception $e) {}
+// ══════════════════════════════════════════════════════════════════════
+// COLLECTION PROGRESS DATA (Niche / Maintenance / Exhume)
+// ══════════════════════════════════════════════════════════════════════
+$nicheTotalDue   = (float)safeScalar($db, "SELECT COALESCE(SUM(total_due),0) FROM cemetery_records WHERE is_locked=0 AND is_delinquent=0 AND UPPER(TRIM(status))<>'DELINQUENT'");
+$nicheTotalPaid  = (float)safeScalar($db, "SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN cemetery_records cr ON cr.id=p.record_id WHERE LOWER(TRIM(p.status))='confirmed' AND LOWER(TRIM(p.particulars))='new niche' AND cr.is_locked=0 AND cr.is_delinquent=0 AND UPPER(TRIM(cr.status))<>'DELINQUENT'");
+$maintTotalDue   = (float)safeScalar($db, "SELECT COALESCE(SUM(maintenance_due),0) FROM cemetery_records WHERE is_locked=0 AND is_delinquent=0 AND UPPER(TRIM(status))<>'DELINQUENT'");
+$maintTotalPaid  = (float)safeScalar($db, "SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN cemetery_records cr ON cr.id=p.record_id WHERE LOWER(TRIM(p.status))='confirmed' AND LOWER(TRIM(p.particulars))='maintenance fee' AND cr.is_locked=0 AND cr.is_delinquent=0 AND UPPER(TRIM(cr.status))<>'DELINQUENT'");
+$exhumeTotalDue  = (float)safeScalar($db, "SELECT COALESCE(SUM(exhume_due),0) FROM cemetery_records WHERE is_locked=0 AND is_delinquent=0 AND UPPER(TRIM(status))<>'DELINQUENT'");
+$exhumeTotalPaid = (float)safeScalar($db, "SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN cemetery_records cr ON cr.id=p.record_id WHERE LOWER(TRIM(p.status))='confirmed' AND LOWER(TRIM(p.particulars))='exhume' AND cr.is_locked=0 AND cr.is_delinquent=0 AND UPPER(TRIM(cr.status))<>'DELINQUENT'");
+$nicheBalPct     = $nicheTotalDue  > 0 ? round(($nicheTotalPaid  / $nicheTotalDue)  * 100) : 0;
+$maintBalPct     = $maintTotalDue  > 0 ? round(($maintTotalPaid  / $maintTotalDue)  * 100) : 0;
+$exhumeBalPct    = $exhumeTotalDue > 0 ? round(($exhumeTotalPaid / $exhumeTotalDue) * 100) : 0;
 
+// ══════════════════════════════════════════════════════════════════════
+// COLLECTION SUMMARY (month-over-month, year-over-year)
+// ══════════════════════════════════════════════════════════════════════
+$thisMonthRevenue = (float)safeScalar($db,
+    "SELECT COALESCE(SUM(amount),0) FROM payments
+     WHERE LOWER(TRIM(status))='confirmed'
+       AND YEAR(date_paid)=YEAR(CURDATE()) AND MONTH(date_paid)=MONTH(CURDATE())", [], 0);
+
+$lastMonthRevenue = (float)safeScalar($db,
+    "SELECT COALESCE(SUM(amount),0) FROM payments
+     WHERE LOWER(TRIM(status))='confirmed'
+       AND YEAR(date_paid)=YEAR(DATE_SUB(CURDATE(), INTERVAL 1 MONTH))
+       AND MONTH(date_paid)=MONTH(DATE_SUB(CURDATE(), INTERVAL 1 MONTH))", [], 0);
+
+$revenueGrowth = $lastMonthRevenue > 0
+    ? round((($thisMonthRevenue - $lastMonthRevenue) / $lastMonthRevenue) * 100, 1)
+    : ($thisMonthRevenue > 0 ? 100 : 0);
+
+$newRecordsThisMonth = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM cemetery_records
+     WHERE YEAR(created_at)=YEAR(CURDATE()) AND MONTH(created_at)=MONTH(CURDATE())", [], 0);
+
+$avgPaymentValue = (float)safeScalar($db,
+    "SELECT COALESCE(AVG(amount),0) FROM payments WHERE LOWER(TRIM(status))='confirmed'", [], 0);
+
+$totalConfirmedPayments = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM payments WHERE LOWER(TRIM(status))='confirmed'", [], 0);
+
+// Best month within the selected reporting window (drives the banner's trophy badge)
+$bestMonthIdx   = 0;
+$bestMonthTotal = 0;
+foreach ($chartRevenueValues as $i => $val) {
+    if ($val > $bestMonthTotal) { $bestMonthTotal = $val; $bestMonthIdx = $i; }
+}
+$bestMonthLabel = $chartMonths[$bestMonthIdx] ?? '';
+
+// ══════════════════════════════════════════════════════════════════════
+// DELINQUENCY TREND — monthly count of records flagged Delinquent
+// (delinquent_flagged_at is set the moment an admin flags a record via
+// action=flag_columbarium on records.php / payments_history.php)
+// ══════════════════════════════════════════════════════════════════════
+$delinquencyTrendRaw = safeQuery($db,
+    "SELECT DATE_FORMAT(delinquent_flagged_at, '%Y-%m') AS mon, COUNT(*) AS cnt
+     FROM cemetery_records
+     WHERE delinquent_flagged_at IS NOT NULL
+       AND delinquent_flagged_at >= DATE_SUB(CURDATE(), INTERVAL :rng MONTH)
+     GROUP BY mon ORDER BY mon ASC", [':rng' => $rangeMonths]);
+
+$delinqTrendMap = array_column($delinquencyTrendRaw, 'cnt', 'mon');
+$delinqNewFlags = [];
+foreach (array_keys($chartRevenue) as $key) $delinqNewFlags[] = (int)($delinqTrendMap[$key] ?? 0);
+
+// Cumulative total flagged as of the start of the reporting window, so the
+// running-total line starts from an accurate baseline rather than zero.
+$flaggedBeforeWindow = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM cemetery_records
+     WHERE delinquent_flagged_at IS NOT NULL
+       AND delinquent_flagged_at < DATE_SUB(CURDATE(), INTERVAL :rng MONTH)", [':rng' => $rangeMonths], 0);
+
+$delinqCumulative = [];
+$running = $flaggedBeforeWindow;
+foreach ($delinqNewFlags as $n) { $running += $n; $delinqCumulative[] = $running; }
+
+$totalFlaggedAllTime = (int)safeScalar($db,
+    "SELECT COUNT(*) FROM cemetery_records WHERE delinquent_flagged_at IS NOT NULL", [], 0);
+$flaggedThisWindow    = array_sum($delinqNewFlags);
+$avgFlaggedPerMonth    = $rangeMonths > 0 ? round($flaggedThisWindow / $rangeMonths, 1) : 0;
+
+// Trend direction: compare 2nd half of window vs 1st half (simple signal)
+$halfIdx      = (int)floor(count($delinqNewFlags) / 2);
+$firstHalfSum = array_sum(array_slice($delinqNewFlags, 0, $halfIdx));
+$secondHalfSum= array_sum(array_slice($delinqNewFlags, $halfIdx));
+$delinqTrendDirection = $secondHalfSum > $firstHalfSum ? 'up' : ($secondHalfSum < $firstHalfSum ? 'down' : 'flat');
+
+// ══════════════════════════════════════════════════════════════════════
+// AGING / COHORT ANALYSIS — how much runway is left across the active
+// book before records hit their next LGU threshold (5-yr niche or
+// annual due date). Reuses $allForMonitoring (already scoped to
+// active, non-locked, non-flagged records) computed above.
+// ══════════════════════════════════════════════════════════════════════
+$agingBuckets = ['0–90 days' => 0, '91–180 days' => 0, '181–365 days' => 0, '1–2 years' => 0, '2+ years' => 0];
+foreach ($allForMonitoring as $row) {
+    $m = lguComputeMonitoring($row);
+    if ($m['monitoring_status'] === 'active' && $m['days_to_threshold'] !== null) {
+        $d = (int)$m['days_to_threshold'];
+        if     ($d <= 90)  $agingBuckets['0–90 days']++;
+        elseif ($d <= 180) $agingBuckets['91–180 days']++;
+        elseif ($d <= 365) $agingBuckets['181–365 days']++;
+        elseif ($d <= 730) $agingBuckets['1–2 years']++;
+        else               $agingBuckets['2+ years']++;
+    }
+}
+$agingTotal = array_sum($agingBuckets);
+
+// ══════════════════════════════════════════════════════════════════════
+// REMINDER EFFECTIVENESS — how many notices have gone out per stage
+// (reminder_stage / reminder_count are set by the "send_reminder"
+// action on records.php / payments_history.php)
+// ══════════════════════════════════════════════════════════════════════
+$reminderStatsRaw = safeQuery($db,
+    "SELECT reminder_stage, COUNT(*) AS records_reminded, COALESCE(SUM(reminder_count),0) AS total_sent
+     FROM cemetery_records
+     WHERE reminder_count > 0 AND reminder_stage IS NOT NULL
+     GROUP BY reminder_stage");
+$reminderStats = ['notification' => 0, 'warning' => 0, 'overdue' => 0];
+$reminderRecordCounts = ['notification' => 0, 'warning' => 0, 'overdue' => 0];
+foreach ($reminderStatsRaw as $row) {
+    $stage = $row['reminder_stage'];
+    if (isset($reminderStats[$stage])) {
+        $reminderStats[$stage] = (int)$row['total_sent'];
+        $reminderRecordCounts[$stage] = (int)$row['records_reminded'];
+    }
+}
+$totalRemindersSent = array_sum($reminderStats);
+
+$hour     = (int)date('H');
+$greeting = $hour < 12 ? 'Good morning' : ($hour < 17 ? 'Good afternoon' : 'Good evening');
 ?>
-<?php include __DIR__ . '/../templates/header.php'; ?>
+<?php include_once __DIR__ . '/../templates/header.php'; ?>
+
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
 
 <style>
-/* ── Base Typography & Colors ─────────────────────────── */
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap');
-
+/* ═══════════════════════════════════════════════
+   ANALYTICS — LGU Cemetery Management (Admin)
+═══════════════════════════════════════════════ */
 :root {
-    --ana-navy:   #0f2044;
-    --ana-blue:   #1a56db;
-    --ana-blue2:  #3b82f6;
-    --ana-teal:   #0891b2;
-    --ana-green:  #16a34a;
-    --ana-amber:  #d97706;
-    --ana-red:    #dc2626;
-    --ana-purple: #7c3aed;
-    --ana-pink:   #db2777;
-    --ana-indigo: #4f46e5;
-    --ana-bg:     #f1f5f9;
-    --ana-card:   #ffffff;
-    --ana-border: #e2e8f0;
-    --ana-text:   #0f172a;
-    --ana-muted:  #64748b;
-    --ana-light:  #f8fafc;
-    --ana-shadow: 0 1px 3px rgba(0,0,0,.06), 0 4px 16px rgba(0,0,0,.06);
-    --ana-shadow-md: 0 4px 24px rgba(0,0,0,.10);
+    --db-bg:        #f0f2f8;
+    --db-surface:   #ffffff;
+    --db-border:    #e2e8f0;
+    --db-navy:      #0d1b2a;
+    --db-ink:       #1c2536;
+    --db-sub:       #64748b;
+    --db-radius:    14px;
+    --db-shadow:    0 2px 14px rgba(13,27,42,.07);
+    --db-shadow-md: 0 4px 20px rgba(13,27,42,.10);
 }
+*, *::before, *::after { box-sizing: border-box; }
+.db-page { font-family: 'Sora', sans-serif; background: var(--db-bg); min-height: 100vh; }
+.db-wrap { padding: 1.25rem 1.5rem; max-width: 100%; overflow-x: hidden; }
 
-body { font-family: 'Plus Jakarta Sans', sans-serif !important; background: var(--ana-bg); }
-
-/* ── Analytics Header ─────────────────────────────────── */
-.ana-header {
-    background: linear-gradient(135deg, #0f2044 0%, #1a3a6e 50%, #1a56db 100%);
-    border-radius: 18px;
-    padding: 1.5rem 2rem;
-    margin-bottom: 1.5rem;
-    position: relative;
-    overflow: hidden;
+/* ── WELCOME BAR ─────────────────────────────── */
+.welcome-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem;
+    margin-bottom: 1.25rem; background: var(--db-surface); border: 1px solid var(--db-border);
+    border-radius: var(--db-radius); padding: .9rem 1.25rem; box-shadow: var(--db-shadow);
 }
-.ana-header::before {
-    content: '';
-    position: absolute;
-    top: -40px; right: -40px;
-    width: 200px; height: 200px;
-    border-radius: 50%;
-    background: rgba(255,255,255,.05);
-}
-.ana-header::after {
-    content: '';
-    position: absolute;
-    bottom: -60px; left: 30%;
-    width: 280px; height: 280px;
-    border-radius: 50%;
-    background: rgba(255,255,255,.03);
-}
-.ana-header h2 { color: #fff; font-size: 1.5rem; font-weight: 800; margin: 0; }
-.ana-header p  { color: rgba(255,255,255,.75); margin: .25rem 0 0; font-size: .84rem; }
-
-/* ── Section Navigation ───────────────────────────────── */
-.ana-nav {
-    display: flex;
-    flex-wrap: wrap;
-    gap: .35rem;
-    margin-bottom: 1.5rem;
-    background: var(--ana-card);
-    border-radius: 14px;
-    padding: .6rem .75rem;
-    box-shadow: var(--ana-shadow);
-}
-.ana-nav a {
-    display: inline-flex; align-items: center; gap: .3rem;
-    padding: .35rem .75rem;
-    border-radius: 8px;
-    font-size: .75rem; font-weight: 700;
-    color: var(--ana-muted);
-    background: transparent;
-    border: none;
-    text-decoration: none;
-    transition: all .15s;
-    letter-spacing: .02em;
-}
-.ana-nav a:hover   { background: #eff6ff; color: var(--ana-blue); }
-.ana-nav a.active  { background: var(--ana-blue); color: #fff; }
-.ana-nav a i       { font-size: .7rem; }
-
-/* ── KPI Cards ────────────────────────────────────────── */
-.kpi-card {
-    border: none;
-    border-radius: 16px;
-    overflow: hidden;
-    box-shadow: var(--ana-shadow);
-    transition: transform .15s, box-shadow .15s;
-    background: var(--ana-card);
-}
-.kpi-card:hover { transform: translateY(-3px); box-shadow: var(--ana-shadow-md); }
-.kpi-icon {
-    width: 52px; height: 52px; border-radius: 13px;
+.welcome-left { display: flex; align-items: center; gap: .9rem; flex-shrink: 0; }
+.welcome-avatar {
+    width: 48px; height: 48px; border-radius: 12px; flex-shrink: 0;
+    background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
     display: flex; align-items: center; justify-content: center;
-    font-size: 1.35rem; flex-shrink: 0;
+    font-size: 1.2rem; color: #fff; box-shadow: 0 4px 12px rgba(79,70,229,.35);
 }
-.kpi-label { font-size: .7rem; font-weight: 700; color: var(--ana-muted); text-transform: uppercase; letter-spacing: .06em; }
-.kpi-value { font-size: 1.75rem; font-weight: 800; color: var(--ana-text); line-height: 1.1; font-family: 'Plus Jakarta Sans', sans-serif; }
-.kpi-sub   { font-size: .71rem; color: #94a3b8; }
-.kpi-trend {
-    display: inline-flex; align-items: center; gap: 3px;
-    font-size: .7rem; font-weight: 700; padding: 2px 7px;
-    border-radius: 20px;
+.welcome-text h2 { margin: 0; font-size: 1.1rem; font-weight: 800; color: var(--db-ink); letter-spacing: -.025em; line-height: 1.2; }
+.welcome-text p { margin: .15rem 0 0; font-size: .75rem; color: var(--db-sub); }
+.welcome-right { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.range-select {
+    padding: .4rem .8rem; border-radius: 9px; border: 1.5px solid var(--db-border);
+    background: #f8fafc; font-size: .74rem; font-weight: 700; color: var(--db-ink);
+    font-family: 'Sora', sans-serif; cursor: pointer; outline: none;
 }
-.kpi-trend.up   { background: #dcfce7; color: #15803d; }
-.kpi-trend.down { background: #fee2e2; color: #dc2626; }
+.range-select:focus { border-color: #4f46e5; }
+.wb-btn {
+    display: inline-flex; align-items: center; gap: .35rem; padding: .4rem .9rem; border-radius: 8px;
+    font-size: .74rem; font-weight: 700; text-decoration: none; border: none; cursor: pointer;
+    white-space: nowrap; transition: all .17s; font-family: 'Sora', sans-serif;
+}
+.wb-btn:hover { transform: translateY(-1px); text-decoration: none; }
+.wb-refresh { background: #f8fafc; color: var(--db-sub); border: 1px solid var(--db-border); }
+.wb-refresh:hover { background: #f1f5f9; color: var(--db-ink); }
+.wb-ghost  { background: rgba(79,70,229,.07); color: #4f46e5; border: 1px solid rgba(79,70,229,.18); }
+.wb-ghost:hover { background: rgba(79,70,229,.14); color: #4338ca; }
+.wb-print  { background: #4f46e5; color: #fff; box-shadow: 0 2px 8px rgba(79,70,229,.3); }
+.wb-print:hover { background: #4338ca; color: #fff; }
 
-/* ── Chart Cards ──────────────────────────────────────── */
-.chart-card {
-    border: none;
-    border-radius: 16px;
-    box-shadow: var(--ana-shadow);
-    background: var(--ana-card);
-    margin-bottom: 1.25rem;
-    overflow: hidden;
+/* ── EXPORT DROPDOWN ─────────────────────────── */
+.export-dropdown { position: relative; }
+.export-menu {
+    position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; min-width: 190px;
+    background: #fff; border: 1px solid var(--db-border); border-radius: 10px;
+    box-shadow: var(--db-shadow-md); padding: .4rem; display: none; flex-direction: column; gap: .15rem;
 }
-.chart-card .card-header {
-    background: var(--ana-card);
-    border-bottom: 1px solid var(--ana-border);
-    border-radius: 16px 16px 0 0 !important;
-    font-weight: 700; font-size: .8rem; color: var(--ana-text);
-    padding: .85rem 1.1rem;
+.export-menu.open { display: flex; }
+.export-menu button {
+    display: flex; align-items: center; gap: .55rem; width: 100%; text-align: left;
+    padding: .55rem .65rem; border: none; background: transparent; border-radius: 7px;
+    font-family: 'Sora', sans-serif; font-size: .76rem; font-weight: 600; color: var(--db-ink);
+    cursor: pointer; transition: background .15s;
 }
-.chart-card .card-body { padding: .9rem 1.1rem; }
-.chart-wrap canvas { width: 100% !important; }
+.export-menu button:hover { background: #f1f5f9; }
+.export-menu button i { font-size: .95rem; width: 18px; text-align: center; }
+.export-menu button.em-pdf i { color: #dc2626; }
+.export-menu button.em-csv i { color: #059669; }
+.export-toast {
+    position: fixed; bottom: 22px; right: 22px; z-index: 999; background: #0d1b2a; color: #fff;
+    padding: .65rem 1.1rem; border-radius: 10px; font-family: 'Sora', sans-serif; font-size: .78rem;
+    font-weight: 600; box-shadow: 0 6px 20px rgba(0,0,0,.25); display: flex; align-items: center; gap: .5rem;
+    opacity: 0; transform: translateY(8px); transition: all .25s ease; pointer-events: none;
+}
+.export-toast.show { opacity: 1; transform: translateY(0); }
+.export-toast i { color: #34d399; }
 
-/* ── Section Title ────────────────────────────────────── */
-.sec-title {
-    font-size: 1.05rem; font-weight: 800; color: var(--ana-navy);
-    border-left: 4px solid var(--ana-blue);
-    padding-left: .65rem; margin-bottom: 1.1rem;
-    display: flex; align-items: center; gap: .5rem;
+/* ── MONITORING BAR ──────────────────────────── */
+.mon-bar {
+    background: var(--db-surface); border-radius: var(--db-radius); border: 1px solid var(--db-border);
+    box-shadow: var(--db-shadow); padding: .7rem 1.1rem; margin-bottom: 1.25rem;
+    display: flex; flex-wrap: wrap; gap: .6rem; align-items: center;
+}
+.mon-bar-label { font-size: .65rem; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; color: var(--db-sub); padding-right: .7rem; border-right: 2px solid #e2e8f0; flex-shrink: 0; white-space: nowrap; }
+.mon-item { display: flex; align-items: center; gap: .4rem; padding: .4rem .85rem; border-radius: 9px; font-size: .74rem; font-weight: 700; border: 1.5px solid transparent; text-decoration: none; transition: all .17s; white-space: nowrap; }
+.mon-item:hover { transform: translateY(-1px); text-decoration: none; }
+.mon-active  { background: #f0fdf4; color: #065f46; border-color: #bbf7d0; }
+.mon-due     { background: #fefce8; color: #713f12; border-color: #fde68a; }
+.mon-urgent  { background: #fff7ed; color: #7c2d12; border-color: #fdba74; }
+.mon-pullout { background: #1a0000; color: #fca5a5; border-color: #7f1d1d; }
+.mon-count { font-family: 'JetBrains Mono', monospace; font-size: .9rem; font-weight: 900; }
+.mon-pulse { width: 6px; height: 6px; border-radius: 50%; background: #dc2626; display: inline-block; animation: mpulse 1s infinite; flex-shrink: 0; }
+@keyframes mpulse { 0%,100%{opacity:1} 50%{opacity:.2} }
+.mon-policy-note { margin-left: auto; font-size: .66rem; color: var(--db-sub); font-style: italic; white-space: nowrap; align-self: center; }
+
+/* ── STAT CARDS ──────────────────────────────── */
+.stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: .9rem; margin-bottom: 1.25rem; }
+.stat-card {
+    background: var(--db-surface); border-radius: var(--db-radius); padding: 1.1rem 1.2rem;
+    border: 1px solid var(--db-border); box-shadow: var(--db-shadow);
+    display: flex; align-items: flex-start; gap: .85rem; min-width: 0;
+}
+.stat-icon { width: 42px; height: 42px; border-radius: 11px; display: flex; align-items: center; justify-content: center; font-size: 1.1rem; flex-shrink: 0; }
+.stat-body { flex: 1; min-width: 0; }
+.stat-label { font-size: .64rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--db-sub); margin-bottom: .25rem; }
+.stat-value { font-size: 1.45rem; font-weight: 900; color: var(--db-ink); line-height: 1; font-family: 'JetBrains Mono', monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-sub   { font-size: .66rem; color: var(--db-sub); margin-top: .28rem; display: flex; align-items: center; gap: .28rem; flex-wrap: wrap; }
+.stat-badge { display: inline-flex; align-items: center; gap: 2px; font-size: .6rem; font-weight: 700; padding: 1px 6px; border-radius: 9px; white-space: nowrap; }
+.sb-green  { background: #dcfce7; color: #166534; }
+.sb-red    { background: #fee2e2; color: #991b1b; }
+.sb-amber  { background: #fef9c3; color: #854d0e; }
+.sb-blue   { background: #dbeafe; color: #1e40af; }
+.sb-gray   { background: #f1f5f9; color: #475569; }
+.si-blue   { background: #eff6ff;  color: #2563eb; }
+.si-green  { background: #f0fdf4;  color: #059669; }
+.si-amber  { background: #fffbeb;  color: #d97706; }
+.si-purple { background: #f5f3ff;  color: #7c3aed; }
+.prog-bar-wrap { background: #f1f5f9; border-radius: 20px; height: 6px; overflow: hidden; margin-top: 6px; }
+.prog-bar-fill { height: 100%; border-radius: 20px; transition: width .6s ease; }
+.pb-green  { background: linear-gradient(90deg,#34d399,#059669); }
+.pb-amber  { background: linear-gradient(90deg,#fbbf24,#d97706); }
+.pb-red    { background: linear-gradient(90deg,#f87171,#dc2626); }
+.pb-blue   { background: linear-gradient(90deg,#60a5fa,#2563eb); }
+
+/* ── YEARLY BANNER ───────────────────────────── */
+.yearly-banner {
+    background: linear-gradient(135deg, #0d1b2a 0%, #1e3a5f 55%, #0d2d4a 100%);
+    border-radius: var(--db-radius); padding: 1.25rem 1.5rem; margin-bottom: 1.25rem;
+    box-shadow: 0 6px 28px rgba(13,27,42,.25); position: relative; overflow: hidden;
+}
+.yearly-banner::before {
+    content: ''; position: absolute; top: -50px; right: -50px; width: 180px; height: 180px;
+    border-radius: 50%; background: rgba(37,99,235,.1); pointer-events: none;
+}
+.yearly-banner-header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 1rem; flex-wrap: wrap; gap: .75rem; position: relative; z-index: 1; }
+.yearly-banner-title { font-size: .88rem; font-weight: 800; color: #fff; display: flex; align-items: center; gap: .5rem; margin: 0; }
+.yearly-banner-subtitle { font-size: .72rem; color: rgba(255,255,255,.5); margin: .15rem 0 0; }
+.yearly-kpis { display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: center; }
+.yearly-kpi { text-align: center; }
+.yearly-kpi-val { font-family: 'JetBrains Mono', monospace; font-size: 1rem; font-weight: 900; color: #fff; line-height: 1; }
+.yearly-kpi-lbl { font-size: .6rem; font-weight: 700; color: rgba(255,255,255,.5); text-transform: uppercase; letter-spacing: .06em; margin-top: 3px; }
+.yearly-chart-wrap { position: relative; z-index: 1; height: 210px; }
+.yearly-best-badge { display: inline-flex; align-items: center; gap: .3rem; background: rgba(16,185,129,.2); border: 1px solid rgba(16,185,129,.4); color: #6ee7b7; border-radius: 20px; padding: .25rem .8rem; font-size: .7rem; font-weight: 700; }
+
+/* ── GRID LAYOUTS ────────────────────────────── */
+.db-grid-2   { display: grid; grid-template-columns: 1fr 1fr; gap: 1.1rem; margin-bottom: 1.1rem; }
+.db-grid-3   { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1.1rem; margin-bottom: 1.1rem; }
+.db-grid-3-1 { display: grid; grid-template-columns: 2fr 1fr; gap: 1.1rem; margin-bottom: 1.1rem; }
+
+/* ── CARDS ───────────────────────────────────── */
+.db-card { background: var(--db-surface); border-radius: var(--db-radius); border: 1px solid var(--db-border); box-shadow: var(--db-shadow); overflow: hidden; }
+.db-card-header { display: flex; align-items: center; justify-content: space-between; padding: .8rem 1.1rem; border-bottom: 1px solid #f1f5f9; }
+.db-card-title  { font-size: .82rem; font-weight: 700; color: #1e293b; display: flex; align-items: center; gap: .45rem; margin: 0; }
+.db-card-link   { font-size: .7rem; color: #4f46e5; font-weight: 700; text-decoration: none; white-space: nowrap; }
+.db-card-link:hover { text-decoration: underline; }
+.db-card-body   { padding: 1rem 1.1rem; }
+.kpi-row { display: grid; grid-template-columns: repeat(3,1fr); gap: .65rem; padding: .7rem 1.1rem; border-top: 1px solid #f1f5f9; }
+.kpi-item { text-align: center; }
+.kpi-value { font-family: 'JetBrains Mono', monospace; font-size: .92rem; font-weight: 800; color: var(--db-ink); }
+.kpi-label { font-size: .58rem; font-weight: 700; color: var(--db-sub); text-transform: uppercase; letter-spacing: .06em; margin-top: 2px; }
+.donut-center { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); text-align: center; pointer-events: none; }
+.donut-center .dv { font-family: 'JetBrains Mono', monospace; font-size: 1.05rem; font-weight: 900; color: #1e293b; }
+.donut-center .dl { font-size: .6rem; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: .06em; }
+.summary-row { display: flex; gap: .65rem; flex-wrap: wrap; padding: .75rem 1.1rem; background: #f8fafc; border-top: 1px solid var(--db-border); font-size: .73rem; color: var(--db-sub); }
+.summary-row .sr-item { display: flex; align-items: center; gap: .3rem; }
+.summary-row .sr-item strong { color: var(--db-ink); }
+
+/* ── RESPONSIVE ──────────────────────────────── */
+@media (max-width: 1280px) { .stat-grid { grid-template-columns: repeat(4, 1fr); } }
+@media (max-width: 1100px) {
+    .stat-grid { grid-template-columns: repeat(2, 1fr); }
+    .db-grid-3, .db-grid-3-1, .db-grid-2 { grid-template-columns: 1fr; }
+    .mon-policy-note { display: none; }
+}
+@media (max-width: 768px) { .stat-grid { grid-template-columns: repeat(2, 1fr); } .welcome-bar { padding: .75rem 1rem; } }
+@media (max-width: 480px) { .stat-grid { grid-template-columns: 1fr; } .db-wrap { padding: .75rem; } }
+
+@media print {
+    .welcome-right, .mon-item, .db-card-link { display: none !important; }
+    .db-page { background: #fff; }
 }
 
-/* ── Tables ───────────────────────────────────────────── */
-.ana-table { width: 100%; border-collapse: collapse; font-size: .81rem; }
-.ana-table thead th {
-    background: var(--ana-light); font-size: .7rem; font-weight: 700;
-    color: var(--ana-muted); text-transform: uppercase; letter-spacing: .05em;
-    border-bottom: 2px solid var(--ana-border); white-space: nowrap;
-    padding: .6rem .8rem;
+/* ── DELINQUENCY TREND / AGING / REMINDERS ───────────────────── */
+.trend-flag {
+    display: inline-flex; align-items: center; gap: 4px; font-size: .68rem; font-weight: 800;
+    padding: .22rem .7rem; border-radius: 20px; white-space: nowrap;
 }
-.ana-table tbody td  { padding: .5rem .8rem; vertical-align: middle; border-bottom: 1px solid #f1f5f9; }
-.ana-table tbody tr:hover { background: #f8fafc; }
-.ana-table .mono { font-family: 'JetBrains Mono', monospace; }
-
-/* ── Filter Bar ───────────────────────────────────────── */
-.filter-bar {
-    background: var(--ana-card);
-    border-radius: 12px;
-    padding: .7rem 1rem;
-    margin-bottom: 1.25rem;
-    display: flex; flex-wrap: wrap; gap: .65rem; align-items: center;
-    box-shadow: var(--ana-shadow);
+.trend-up   { background: #fee2e2; color: #991b1b; }
+.trend-down { background: #dcfce7; color: #166534; }
+.trend-flat { background: #f1f5f9; color: #475569; }
+.aging-row { display: flex; align-items: center; gap: .6rem; font-size: .73rem; margin-bottom: .55rem; }
+.aging-label { width: 92px; flex-shrink: 0; color: var(--db-ink); font-weight: 600; }
+.aging-bar-wrap { flex: 1; background: #f1f5f9; border-radius: 20px; height: 14px; overflow: hidden; position: relative; }
+.aging-bar-fill { height: 100%; border-radius: 20px; transition: width .6s ease; }
+.aging-count { width: 34px; text-align: right; flex-shrink: 0; font-family: 'JetBrains Mono', monospace; font-weight: 800; color: var(--db-ink); font-size: .74rem; }
+.reminder-stage-card {
+    display: flex; align-items: center; justify-content: space-between; padding: .6rem .8rem;
+    border-radius: 10px; margin-bottom: .5rem; font-size: .74rem;
 }
-.filter-bar label { font-size: .78rem; font-weight: 700; color: var(--ana-text); margin: 0; }
-.filter-bar .form-select, .filter-bar .form-control {
-    font-size: .8rem; padding: .32rem .65rem; border-radius: 8px;
-    border: 1.5px solid var(--ana-border); max-width: 140px;
-}
-
-/* ── Progress bars ────────────────────────────────────── */
-.ana-progress { border-radius: 30px; height: 9px; background: #f1f5f9; overflow: hidden; }
-.ana-progress-bar { height: 100%; border-radius: 30px; transition: width .6s ease; }
-
-/* ── Badges ───────────────────────────────────────────── */
-.live-badge {
-    display: inline-flex; align-items: center; gap: 4px;
-    background: #d1fae5; color: #065f46; font-size: .62rem; font-weight: 700;
-    padding: 2px 9px; border-radius: 12px; border: 1px solid #a7f3d0;
-}
-.live-dot { width: 6px; height: 6px; border-radius: 50%; background: #10b981; animation: blink 1.8s infinite; }
-@keyframes blink { 0%,100%{opacity:1}50%{opacity:.2} }
-
-.stat-badge {
-    display: inline-flex; align-items: center; gap: 3px;
-    font-size: .65rem; font-weight: 700;
-    padding: 2px 8px; border-radius: 20px;
-}
-
-/* ── Alert banners ───────────────────────────────────── */
-.ana-alert {
-    border-radius: 10px; padding: .6rem 1rem;
-    font-size: .8rem; font-weight: 600;
-    display: flex; align-items: center; gap: .5rem;
-    margin-bottom: .75rem;
-}
-
-/* ── Empty State ─────────────────────────────────────── */
-.chart-empty {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    height: 100%; min-height: 120px; color: #94a3b8;
-}
-.chart-empty i { font-size: 2rem; opacity: .25; margin-bottom: .5rem; }
-.chart-empty p { font-size: .78rem; margin: 0; text-align: center; }
-
-/* ── Notification pills ──────────────────────────────── */
-.notif-type-pill {
-    display: inline-block; font-size: .65rem; font-weight: 700;
-    padding: 2px 8px; border-radius: 20px;
-    background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe;
-}
-
-/* ── Responsive ──────────────────────────────────────── */
-@media (max-width: 576px) {
-    .kpi-value { font-size: 1.3rem; }
-    .ana-nav a { font-size: .7rem; padding: .3rem .55rem; }
-    .ana-header { padding: 1rem 1.1rem; }
-    .ana-header h2 { font-size: 1.1rem; }
-}
+.rs-notification { background: #fefce8; border: 1px solid #fde68a; }
+.rs-warning       { background: #fff7ed; border: 1px solid #fdba74; }
+.rs-overdue        { background: #fef2f2; border: 1px solid #fca5a5; }
+.rs-val  { font-family: 'JetBrains Mono', monospace; font-weight: 900; font-size: .95rem; }
+.rs-sub  { font-size: .63rem; color: var(--db-sub); margin-top: 1px; }
 </style>
 
-<!-- ══════════════════════════════════════════════════════════════
-     ANALYTICS HEADER
-══════════════════════════════════════════════════════════════ -->
-<div class="ana-header d-flex flex-wrap justify-content-between align-items-center gap-3">
-    <div>
-        <h2><i class="fas fa-chart-mixed me-2"></i>Analytics Dashboard</h2>
-        <p>Data-driven insights for cemetery operations, payments, and capacity — <?php echo date('F j, Y'); ?></p>
+<div class="db-page">
+<div class="db-wrap">
+
+<!-- ═══════════════════════════════════════
+     WELCOME BAR
+═══════════════════════════════════════ -->
+<div class="welcome-bar">
+    <div class="welcome-left">
+        <div class="welcome-avatar"><i class="bi bi-graph-up-arrow"></i></div>
+        <div class="welcome-text">
+            <h2>Analytics</h2>
+            <p><?= htmlspecialchars($greeting) ?>, <?= htmlspecialchars($adminFirst) ?> — revenue, collection & compliance trends.</p>
+        </div>
     </div>
-    <div class="d-flex gap-2 align-items-center flex-wrap">
-        <span class="live-badge"><span class="live-dot"></span>LIVE DATA</span>
-        <button onclick="refreshAllCharts()" id="refreshBtn" class="btn btn-sm btn-light fw-bold" style="font-size:.78rem;border-radius:8px;">
-            <i class="fas fa-sync-alt me-1"></i>Refresh
-        </button>
-        <a href="?section=<?php echo $section; ?>&year=<?php echo $filterYear; ?>&export=pdf" class="btn btn-sm btn-light fw-bold" style="font-size:.78rem;border-radius:8px;">
-            <i class="fas fa-file-pdf me-1 text-danger"></i>PDF
-        </a>
-        <a href="?section=<?php echo $section; ?>&year=<?php echo $filterYear; ?>&export=csv" class="btn btn-sm btn-light fw-bold" style="font-size:.78rem;border-radius:8px;">
-            <i class="fas fa-file-csv me-1 text-success"></i>CSV
-        </a>
+    <div class="welcome-right">
+        <form method="get" style="margin:0;">
+            <select name="range" class="range-select" onchange="this.form.submit()">
+                <option value="3"  <?= $rangeMonths===3  ? 'selected':'' ?>>Last 3 months</option>
+                <option value="6"  <?= $rangeMonths===6  ? 'selected':'' ?>>Last 6 months</option>
+                <option value="12" <?= $rangeMonths===12 ? 'selected':'' ?>>Last 12 months</option>
+                <option value="24" <?= $rangeMonths===24 ? 'selected':'' ?>>Last 24 months</option>
+                <option value="36" <?= $rangeMonths===36 ? 'selected':'' ?>>Last 36 months</option>
+            </select>
+        </form>
+        <button class="wb-btn wb-refresh" onclick="location.reload()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
+        <div class="export-dropdown">
+            <button class="wb-btn wb-print" id="exportToggleBtn" onclick="toggleExportMenu(event)">
+                <i class="bi bi-download"></i> Export <i class="bi bi-caret-down-fill" style="font-size:.55rem;"></i>
+            </button>
+            <div class="export-menu" id="exportMenu">
+               
+                <button class="em-csv" onclick="exportAnalyticsCSV()"><i class="bi bi-file-earmark-spreadsheet-fill"></i> Export as CSV</button>
+            </div>
+        </div>
+        <a href="dashboard.php" class="wb-btn wb-ghost"><i class="bi bi-speedometer2"></i> Dashboard</a>
     </div>
 </div>
 
-<!-- ══════════════════════════════════════════════════════════════
-     SECTION NAVIGATION
-══════════════════════════════════════════════════════════════ -->
-<div class="ana-nav">
-    <?php
-    $navItems = [
-        'overview'      => ['icon' => 'fas fa-th-large',              'label' => 'Overview'],
-        'burial'        => ['icon' => 'fas fa-cross',                  'label' => 'Burial'],
-        'revenue'       => ['icon' => 'fas fa-peso-sign',              'label' => 'Revenue'],
-        'payment'       => ['icon' => 'fas fa-credit-card',            'label' => 'Payments'],
-        'due_overdue'   => ['icon' => 'fas fa-clock-rotate-left',      'label' => 'Due & Overdue'],
-        'space'         => ['icon' => 'fas fa-map',                    'label' => 'Space'],
-        'expiring'      => ['icon' => 'fas fa-hourglass-half',         'label' => 'Expiring'],
-        'staff'         => ['icon' => 'fas fa-users-cog',              'label' => 'Staff'],
-        'demographic'   => ['icon' => 'fas fa-people-group',           'label' => 'Demographics'],
-        'notifications' => ['icon' => 'fas fa-bell',                   'label' => 'Notifications'],
-        'trends'        => ['icon' => 'fas fa-arrow-trend-up',         'label' => 'Trends'],
-    ];
-    foreach ($navItems as $key => $nav): ?>
-    <a href="?section=<?php echo $key; ?>&year=<?php echo $filterYear; ?>" class="<?php echo $section===$key?'active':''; ?>">
-        <i class="<?php echo $nav['icon']; ?>"></i><?php echo $nav['label']; ?>
+<!-- ═══════════════════════════════════════
+     MONITORING BAR
+═══════════════════════════════════════ -->
+<div class="mon-bar">
+    <span class="mon-bar-label"><i class="bi bi-activity me-1"></i>Compliance Snapshot</span>
+    <a href="records.php?status=Active" class="mon-item mon-active">
+        <span class="mon-count"><?= number_format($monCounts['active']) ?></span><span>🟢 Active</span>
     </a>
-    <?php endforeach; ?>
+    <a href="records.php?status=Notification" class="mon-item mon-due">
+        <span class="mon-count"><?= number_format($monCounts['notification']) ?></span><span>🟡 Notification (Yr 1)</span>
+    </a>
+    <a href="records.php?status=Warning" class="mon-item mon-urgent">
+        <?php if ($monCounts['warning'] > 0): ?><span class="mon-pulse"></span><?php endif; ?>
+        <span class="mon-count"><?= number_format($monCounts['warning']) ?></span><span>🟠 Warning (Yr 2)</span>
+    </a>
+    <a href="records.php?status=Overdue" class="mon-item" style="background:#fef2f2;color:#7f1d1d;border-color:#fca5a5;">
+        <?php if ($monCounts['overdue'] > 0): ?><span class="mon-pulse"></span><?php endif; ?>
+        <span class="mon-count"><?= number_format($monCounts['overdue']) ?></span><span>🔴 Overdue (Yr 3)</span>
+    </a>
+    <a href="records.php?status=Delinquent_Pending" class="mon-item mon-pullout">
+        <?php if ($monCounts['delinquent_pending'] > 0): ?><span class="mon-pulse"></span><?php endif; ?>
+        <span class="mon-count"><?= number_format($monCounts['delinquent_pending']) ?></span><span>🟣 Ready to Flag</span>
+    </a>
+    <?php if ($delinquentCount > 0): ?>
+    <a href="columbarium_transfer.php" class="mon-item" style="background:#0a0a0a;color:#fca5a5;border-color:#3f3f3f;">
+        <span class="mon-pulse"></span><span class="mon-count"><?= $delinquentCount ?></span><span>⚫ Columbarium Queue</span>
+    </a>
+    <?php endif; ?>
+    <div class="mon-policy-note"><i class="bi bi-info-circle me-1"></i>No penalty · No interest · LGU policy</div>
 </div>
 
-<!-- ══════════════════════════════════════════════════════════════
-     YEAR FILTER
-══════════════════════════════════════════════════════════════ -->
-<div class="filter-bar">
-    <label><i class="fas fa-calendar-days me-1"></i>Year:</label>
-    <form method="GET" class="d-flex gap-2 align-items-center" id="filterForm">
-        <input type="hidden" name="section" value="<?php echo $section; ?>">
-        <select name="year" class="form-select" onchange="document.getElementById('filterForm').submit()">
-            <?php foreach ($yearOptions as $y): ?>
-            <option value="<?php echo $y; ?>" <?php echo $filterYear===$y?'selected':''; ?>><?php echo $y; ?></option>
+<!-- ═══════════════════════════════════════
+     STAT CARDS
+═══════════════════════════════════════ -->
+<div class="stat-grid">
+    <div class="stat-card">
+        <div class="stat-icon si-green"><i class="bi bi-cash-coin"></i></div>
+        <div class="stat-body">
+            <div class="stat-label">Total Revenue</div>
+            <div class="stat-value" style="font-size:1.2rem;">₱<?= number_format($totalRevenue, 0) ?></div>
+            <div class="stat-sub">
+                <span class="stat-badge <?= $revenueGrowth >= 0 ? 'sb-green' : 'sb-red' ?>">
+                    <?= $revenueGrowth >= 0 ? '▲' : '▼' ?> <?= abs($revenueGrowth) ?>% vs last month
+                </span>
+            </div>
+        </div>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon si-amber"><i class="bi bi-exclamation-circle"></i></div>
+        <div class="stat-body">
+            <div class="stat-label">Outstanding Balance</div>
+            <div class="stat-value" style="font-size:1.2rem;color:#d97706;">₱<?= number_format($totalOutstanding, 0) ?></div>
+            <div class="stat-sub"><span class="stat-badge sb-amber"><?= $collPct ?>% collected</span></div>
+            <div class="prog-bar-wrap"><div class="prog-bar-fill <?= $collPct >= 80 ? 'pb-green' : ($collPct >= 50 ? 'pb-amber' : 'pb-red') ?>" style="width:<?= $collPct ?>%;"></div></div>
+        </div>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon si-blue"><i class="bi bi-receipt-cutoff"></i></div>
+        <div class="stat-body">
+            <div class="stat-label">Avg. Payment Value</div>
+            <div class="stat-value" style="font-size:1.2rem;">₱<?= number_format($avgPaymentValue, 0) ?></div>
+            <div class="stat-sub"><span class="stat-badge sb-blue"><?= number_format($totalConfirmedPayments) ?> confirmed txns</span></div>
+        </div>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon si-purple"><i class="bi bi-archive"></i></div>
+        <div class="stat-body">
+            <div class="stat-label">Total Records</div>
+            <div class="stat-value"><?= number_format($totalRecords) ?></div>
+            <div class="stat-sub">
+                <span class="stat-badge sb-green">+<?= $newRecordsThisMonth ?> this month</span>
+                <span class="stat-badge sb-gray"><?= $totalArchived ?> archived</span>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     TOTAL COLLECTION — PER MONTH
+═══════════════════════════════════════ -->
+<div class="yearly-banner">
+    <div class="yearly-banner-header">
+        <div>
+            <h6 class="yearly-banner-title"><i class="bi bi-bar-chart-steps"></i> Total Collection — Per Month</h6>
+            <p class="yearly-banner-subtitle">Confirmed payments · Last <?= $rangeMonths ?> months</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
+            <?php if ($bestMonthTotal > 0): ?>
+            <span class="yearly-best-badge"><i class="bi bi-trophy-fill"></i> Best: <?= htmlspecialchars($bestMonthLabel) ?> · ₱<?= number_format($bestMonthTotal, 0) ?></span>
+            <?php endif; ?>
+            <div class="yearly-kpis">
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val">₱<?= number_format($thisMonthRevenue/1000, 1) ?>K</div>
+                    <div class="yearly-kpi-lbl">This Month</div>
+                </div>
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val">₱<?= number_format($lastMonthRevenue/1000, 1) ?>K</div>
+                    <div class="yearly-kpi-lbl">Last Month</div>
+                </div>
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val" style="color:<?= $revenueGrowth >= 0 ? '#6ee7b7' : '#fca5a5' ?>;">
+                        <?= $revenueGrowth >= 0 ? '+' : '' ?><?= $revenueGrowth ?>%
+                    </div>
+                    <div class="yearly-kpi-lbl">MoM Growth</div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="yearly-chart-wrap"><canvas id="totalCollectionChart"></canvas></div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     TOTAL COLLECTION — PER YEAR
+     (grouped by the actual year each confirmed payment was recorded)
+═══════════════════════════════════════ -->
+<div class="yearly-banner">
+    <div class="yearly-banner-header">
+        <div>
+            <h6 class="yearly-banner-title"><i class="bi bi-calendar3-range"></i> Total Collection — Per Year</h6>
+            <p class="yearly-banner-subtitle">Confirmed payments · <?= $earliestPaymentYear ?>–<?= $currentYearNow ?> (grouped by payment record year)</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
+            <?php if ($bestYearTotal > 0): ?>
+            <span class="yearly-best-badge"><i class="bi bi-trophy-fill"></i> Best: <?= $bestYear ?: '—' ?> · ₱<?= number_format($bestYearTotal, 0) ?></span>
+            <?php endif; ?>
+            <div class="yearly-kpis">
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val">₱<?= number_format($currentYearTotal/1000, 1) ?>K</div>
+                    <div class="yearly-kpi-lbl"><?= $currentYearNow ?></div>
+                </div>
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val">₱<?= number_format($prevYearTotal/1000, 1) ?>K</div>
+                    <div class="yearly-kpi-lbl"><?= $currentYearNow - 1 ?></div>
+                </div>
+                <div class="yearly-kpi">
+                    <div class="yearly-kpi-val" style="color:<?= $yoyGrowth >= 0 ? '#6ee7b7' : '#fca5a5' ?>;">
+                        <?= $yoyGrowth >= 0 ? '+' : '' ?><?= $yoyGrowth ?>%
+                    </div>
+                    <div class="yearly-kpi-lbl">YoY Growth</div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="yearly-chart-wrap"><canvas id="totalCollectionYearChart"></canvas></div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     ROW 1: MONTHLY REVENUE + STATUS DONUT
+═══════════════════════════════════════ -->
+<div class="db-grid-3-1">
+    <div class="db-card">
+        <div class="db-card-header">
+            <h6 class="db-card-title"><i class="bi bi-bar-chart-fill" style="color:#2563eb;"></i> Total Collection — Per Year</h6>
+            <a href="payments_history.php" class="db-card-link">View Payments →</a>
+        </div>
+        <div class="db-card-body"><div style="position:relative;height:230px;"><canvas id="yearlyRevenueChart"></canvas></div></div>
+        <div class="kpi-row">
+            <div class="kpi-item"><div class="kpi-value">₱<?= number_format($currentYearTotal/1000,1) ?>K</div><div class="kpi-label"><?= $currentYearNow ?></div></div>
+            <div class="kpi-item"><div class="kpi-value">₱<?= number_format($prevYearTotal/1000,1) ?>K</div><div class="kpi-label"><?= $currentYearNow - 1 ?></div></div>
+            <div class="kpi-item">
+                <div class="kpi-value" style="color:<?= $yoyGrowth >= 0 ? '#059669' : '#dc2626' ?>;"><?= $yoyGrowth >= 0 ? '+' : '' ?><?= $yoyGrowth ?>%</div>
+                <div class="kpi-label">YoY Growth</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-pie-chart-fill" style="color:#7c3aed;"></i> Status Breakdown</h6></div>
+        <div class="db-card-body">
+            <div style="position:relative;height:175px;"><canvas id="statusDonutChart"></canvas>
+                <div class="donut-center"><div class="dv"><?= number_format($totalActive) ?></div><div class="dl">Active</div></div>
+            </div>
+        </div>
+        <div style="padding:.5rem 1.1rem 1rem;">
+            <?php
+            $donutRows = [
+                ['🟢 Active',        $monCounts['active'], '#10b981'],
+                ['🟡 Notification',  $monCounts['notification'], '#eab308'],
+                ['🟠 Warning',       $monCounts['warning'], '#f97316'],
+                ['🔴 Overdue',       $monCounts['overdue'], '#dc2626'],
+                ['🟣 Ready to Flag', $monCounts['delinquent_pending'], '#7c3aed'],
+            ];
+            foreach ($donutRows as [$lbl, $cnt, $clr]):
+            ?>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:.71rem;margin-bottom:.3rem;">
+                <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:<?= $clr ?>;margin-right:5px;"></span><?= $lbl ?></span>
+                <strong><?= number_format($cnt) ?></strong>
+            </div>
             <?php endforeach; ?>
-        </select>
-        <button type="submit" class="btn btn-sm btn-primary" style="font-size:.78rem;padding:.32rem .8rem;border-radius:8px;">
-            <i class="fas fa-filter me-1"></i>Apply
-        </button>
-    </form>
-    <span class="ms-auto text-muted" style="font-size:.73rem;">
-        Showing: <strong><?php echo $filterYear; ?></strong>
-        &nbsp;<span id="globalLastUpdated" style="color:#94a3b8;font-size:.68rem;"></span>
-    </span>
-</div>
-
-<!-- ══════════════════════════════════════════════════════════════
-     GLOBAL KPI CARDS (all sections)
-══════════════════════════════════════════════════════════════ -->
-<div class="row g-3 mb-4">
-    <div class="col-6 col-sm-3">
-        <div class="card kpi-card h-100">
-            <div class="card-body d-flex align-items-center gap-3 py-3">
-                <div class="kpi-icon" style="background:#eff6ff;"><i class="fas fa-cross" style="color:#1a56db;"></i></div>
-                <div>
-                    <div class="kpi-label">Total Burials</div>
-                    <div class="kpi-value" id="kpiTotalBurials"><?php echo number_format($totalBurials); ?></div>
-                    <div class="kpi-sub">All-time records</div>
-                </div>
-            </div>
         </div>
     </div>
-    <div class="col-6 col-sm-3">
-        <div class="card kpi-card h-100" style="border-left:4px solid #8b5cf6;">
-            <div class="card-body d-flex align-items-center gap-3 py-3">
-                <div class="kpi-icon" style="background:#f5f3ff;"><i class="fas fa-ban" style="color:#8b5cf6;"></i></div>
-                <div style="min-width:0;">
-                    <div class="kpi-label">Total Excluded</div>
-                    <div class="kpi-value" id="kpiTotalExcluded" style="color:#8b5cf6;font-size:1.45rem;">
-                        ₱<?php
-                            $excDisp = $totalExcluded;
-                            echo $excDisp>=1000000?number_format($excDisp/1000000,1).'M':($excDisp>=1000?number_format($excDisp/1000,1).'k':number_format($excDisp,0));
-                        ?>
-                    </div>
-                    <div class="kpi-sub" style="color:#7c3aed;">New Niche · Floor · Layer</div>
-                    <?php if ($totalExcluded >= 50000): ?>
-                    <span style="display:inline-block;margin-top:3px;font-size:.62rem;font-weight:700;background:#ede9fe;color:#7c3aed;padding:1px 7px;border-radius:10px;">
-                        <i class="fas fa-circle-info me-1"></i>≥ ₱50,000 threshold
+</div>
+
+<!-- ═══════════════════════════════════════
+     ROW 2: RECORDS TREND + REV BY TYPE + GRAVE TYPE
+═══════════════════════════════════════ -->
+<div class="db-grid-3">
+    <div class="db-card">
+        <div class="db-card-header">
+            <h6 class="db-card-title"><i class="bi bi-graph-up" style="color:#059669;"></i> Records Added / Month</h6>
+            <a href="records.php" class="db-card-link">All →</a>
+        </div>
+        <div class="db-card-body"><div style="height:170px;"><canvas id="recordsTrendChart"></canvas></div></div>
+        <div class="summary-row">
+            <div class="sr-item"><i class="bi bi-plus-circle-fill" style="color:#059669;"></i> <strong>+<?= $newRecordsThisMonth ?></strong> this month</div>
+            <div class="sr-item"><i class="bi bi-archive" style="color:#94a3b8;"></i> <strong><?= $totalRecords ?></strong> total</div>
+        </div>
+    </div>
+
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-pie-chart" style="color:#d97706;"></i> Revenue by Type</h6></div>
+        <div class="db-card-body"><div style="position:relative;height:170px;"><canvas id="revenueTypeChart"></canvas></div></div>
+        <div style="padding:.45rem 1.1rem 1rem;">
+            <?php foreach ($revenueByType as $rt): ?>
+            <div style="display:flex;justify-content:space-between;font-size:.71rem;margin-bottom:.28rem;">
+                <span><?= match($rt['particulars']) { 'New Niche'=>'🏛', 'Maintenance Fee'=>'🔧', 'Exhume'=>'⚰', default=>'💰' } ?> <?= htmlspecialchars($rt['particulars'] ?? 'Other') ?></span>
+                <strong>₱<?= number_format(floatval($rt['total']), 0) ?></strong>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-bar-chart" style="color:#0d9488;"></i> Grave Type</h6></div>
+        <div class="db-card-body"><div style="height:170px;"><canvas id="graveTypeChart"></canvas></div></div>
+        <div style="padding:.45rem 1.1rem 1rem;">
+            <?php foreach ($graveTypes as $gt): ?>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:.71rem;margin-bottom:.28rem;">
+                <span><?= htmlspecialchars($gt['grave_type']) ?></span>
+                <div style="display:flex;align-items:center;gap:.45rem;">
+                    <div class="prog-bar-wrap" style="width:70px;margin-top:0;"><div class="prog-bar-fill pb-blue" style="width:<?= $totalActive > 0 ? round(($gt['cnt']/$totalActive)*100) : 0 ?>%;"></div></div>
+                    <strong style="font-family:'JetBrains Mono',monospace;"><?= number_format($gt['cnt']) ?></strong>
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     ROW 3: COLLECTION PROGRESS + PAYMENT TYPE TREND
+═══════════════════════════════════════ -->
+<div class="db-grid-2">
+    <div class="db-card">
+        <div class="db-card-header">
+            <h6 class="db-card-title"><i class="bi bi-currency-dollar" style="color:#059669;"></i> Collection Progress</h6>
+            <a href="payments_history.php" class="db-card-link">Details →</a>
+        </div>
+        <div class="db-card-body"><div style="height:190px;"><canvas id="collectionChart"></canvas></div></div>
+        <div style="padding:.65rem 1.1rem 1rem;display:flex;flex-direction:column;gap:.6rem;">
+            <?php
+            $progRows = [
+                ['🏛 New Niche',    $nicheBalPct,   $nicheTotalPaid,   $nicheTotalDue,   '#2563eb', 'pb-blue'],
+                ['🔧 Maintenance',  $maintBalPct,   $maintTotalPaid,   $maintTotalDue,   '#d97706', 'pb-amber'],
+                ['⚰ Exhume',        $exhumeBalPct,  $exhumeTotalPaid,  $exhumeTotalDue,  '#7c3aed', 'pb-blue'],
+            ];
+            foreach ($progRows as [$lbl, $pct, $paid, $due, $clr, $pbCls]):
+            ?>
+            <div>
+                <div style="display:flex;justify-content:space-between;font-size:.71rem;margin-bottom:3px;">
+                    <span><?= $lbl ?></span>
+                    <span><strong style="color:<?= $clr ?>;"><?= $pct ?>%</strong> · ₱<?= number_format($paid,0) ?> / ₱<?= number_format($due,0) ?></span>
+                </div>
+                <div class="prog-bar-wrap"><div class="prog-bar-fill <?= $pbCls ?>" style="<?= $lbl==='⚰ Exhume'?'background:linear-gradient(90deg,#c084fc,#7c3aed);':'' ?>width:<?= $pct ?>%;"></div></div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-graph-up-arrow" style="color:#4f46e5;"></i> Payment Type Trend (<?= $rangeMonths ?> Months)</h6></div>
+        <div class="db-card-body"><div style="height:280px;"><canvas id="paymentTypeTrendChart"></canvas></div></div>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     ROW 4: DELINQUENCY TREND + AGING / COHORT + REMINDER EFFECTIVENESS
+═══════════════════════════════════════ -->
+<div class="db-grid-3-1">
+    <div class="db-card">
+        <div class="db-card-header">
+            <h6 class="db-card-title"><i class="bi bi-graph-up-arrow" style="color:#7c3aed;"></i> Delinquency Trend — Records Flagged / Month</h6>
+            <a href="columbarium_transfer.php" class="db-card-link">Columbarium Queue →</a>
+        </div>
+        <div class="db-card-body"><div style="position:relative;height:220px;"><canvas id="delinquencyTrendChart"></canvas></div></div>
+        <div class="kpi-row" style="grid-template-columns:repeat(4,1fr);">
+            <div class="kpi-item"><div class="kpi-value"><?= $totalFlaggedAllTime ?></div><div class="kpi-label">All-Time Flagged</div></div>
+            <div class="kpi-item"><div class="kpi-value"><?= $flaggedThisWindow ?></div><div class="kpi-label">Last <?= $rangeMonths ?>mo</div></div>
+            <div class="kpi-item"><div class="kpi-value"><?= $avgFlaggedPerMonth ?></div><div class="kpi-label">Avg / Month</div></div>
+            <div class="kpi-item">
+                <div class="kpi-value">
+                    <span class="trend-flag trend-<?= $delinqTrendDirection ?>">
+                        <?= $delinqTrendDirection === 'up' ? '▲ Rising' : ($delinqTrendDirection === 'down' ? '▼ Falling' : '— Flat') ?>
                     </span>
-                    <?php endif; ?>
-                    <a href="payments_history.php?filter=excluded" style="display:block;font-size:.72rem;font-weight:700;color:#8b5cf6;margin-top:4px;text-decoration:none;">View excluded →</a>
                 </div>
+                <div class="kpi-label">Recent Trend</div>
             </div>
         </div>
     </div>
-    <div class="col-6 col-sm-3">
-        <div class="card kpi-card h-100">
-            <div class="card-body d-flex align-items-center gap-3 py-3">
-                <div class="kpi-icon" style="background:#fef2f2;"><i class="fas fa-user-xmark" style="color:#dc2626;"></i></div>
-                <div>
-                    <div class="kpi-label">Unpaid Clients</div>
-                    <div class="kpi-value" id="kpiUnpaid"><?php echo number_format($unpaidClients); ?></div>
-                    <div class="kpi-sub">No payment on record</div>
-                </div>
+
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-hourglass-split" style="color:#2563eb;"></i> Aging — Runway to Threshold</h6></div>
+        <div class="db-card-body">
+            <?php
+            $agingColors = ['0–90 days' => '#dc2626', '91–180 days' => '#ea580c', '181–365 days' => '#eab308', '1–2 years' => '#2563eb', '2+ years' => '#059669'];
+            foreach ($agingBuckets as $label => $cnt):
+                $pct = $agingTotal > 0 ? round(($cnt / $agingTotal) * 100) : 0;
+                $clr = $agingColors[$label];
+            ?>
+            <div class="aging-row">
+                <span class="aging-label"><?= htmlspecialchars($label) ?></span>
+                <div class="aging-bar-wrap"><div class="aging-bar-fill" style="width:<?= $pct ?>%;background:<?= $clr ?>;"></div></div>
+                <span class="aging-count"><?= $cnt ?></span>
             </div>
-        </div>
-    </div>
-    <div class="col-6 col-sm-3">
-        <div class="card kpi-card h-100">
-            <div class="card-body d-flex align-items-center gap-3 py-3">
-                <div class="kpi-icon" style="background:#fefce8;"><i class="fas fa-map-pin" style="color:#d97706;"></i></div>
-                <div>
-                    <div class="kpi-label">Available Slots</div>
-                    <div class="kpi-value" id="kpiSlots"><?php echo number_format($availableSlots); ?></div>
-                    <div class="kpi-sub">of <?php echo number_format($totalSlots); ?> total</div>
-                </div>
+            <?php endforeach; ?>
+            <div style="margin-top:.6rem;font-size:.68rem;color:#94a3b8;">
+                <?= $agingTotal ?> active record<?= $agingTotal !== 1 ? 's' : '' ?> counting down to a 5-yr niche or annual due-date threshold.
             </div>
         </div>
     </div>
 </div>
 
-<!-- ══════════════════════════════════════════════════════════════
-     OVERVIEW SECTION
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'overview'): ?>
-<div class="sec-title"><i class="fas fa-th-large text-primary"></i>System Overview</div>
-<div class="row g-3">
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-primary"></i>Monthly Burial Trend — <?php echo $filterYear; ?></span>
-                <div class="d-flex gap-2 align-items-center">
-                    <span class="stat-badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25" id="burialTrendTotal"><?php echo array_sum($monthlyBurials); ?> burials</span>
-                    <span class="live-badge"><span class="live-dot"></span>LIVE</span>
+<div class="db-grid-2">
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-bell-fill" style="color:#d97706;"></i> Reminder Effectiveness</h6></div>
+        <div class="db-card-body">
+            <?php if ($totalRemindersSent > 0): ?>
+            <div class="reminder-stage-card rs-notification">
+                <span>🟡 Notification (Yr 1)</span>
+                <div style="text-align:right;">
+                    <div class="rs-val" style="color:#713f12;"><?= $reminderStats['notification'] ?></div>
+                    <div class="rs-sub"><?= $reminderRecordCounts['notification'] ?> record<?= $reminderRecordCounts['notification'] !== 1 ? 's' : '' ?> reminded</div>
                 </div>
             </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;"><canvas id="burialTrendChart"></canvas></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-circle-half-stroke me-1 text-warning"></i>Payment Status</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:210px;"><canvas id="paymentStatusChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-area me-1 text-success"></i>Monthly Revenue — <?php echo $filterYear; ?></span>
-                <div class="d-flex gap-2 align-items-center">
-                    <span class="stat-badge bg-success bg-opacity-10 text-success border border-success border-opacity-25" id="revenueTrendTotal">₱<?php echo number_format(array_sum($monthlyRevenue),2); ?></span>
-                    <span class="live-badge"><span class="live-dot"></span>LIVE</span>
+            <div class="reminder-stage-card rs-warning">
+                <span>🟠 Warning (Yr 2)</span>
+                <div style="text-align:right;">
+                    <div class="rs-val" style="color:#7c2d12;"><?= $reminderStats['warning'] ?></div>
+                    <div class="rs-sub"><?= $reminderRecordCounts['warning'] ?> record<?= $reminderRecordCounts['warning'] !== 1 ? 's' : '' ?> reminded</div>
                 </div>
             </div>
-            <div class="card-body"><div class="chart-wrap" style="height:210px;"><canvas id="revenueTrendChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-tags me-1 text-info"></i>Revenue by Type</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($typeLabels)): ?><canvas id="revenueTypeChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-tags"></i><p>No payment type data.</p></div>
-                    <?php endif; ?>
+            <div class="reminder-stage-card rs-overdue">
+                <span>🔴 Overdue (Yr 3)</span>
+                <div style="text-align:right;">
+                    <div class="rs-val" style="color:#991b1b;"><?= $reminderStats['overdue'] ?></div>
+                    <div class="rs-sub"><?= $reminderRecordCounts['overdue'] ?> record<?= $reminderRecordCounts['overdue'] !== 1 ? 's' : '' ?> reminded</div>
                 </div>
             </div>
+            <div style="margin-top:.5rem;font-size:.68rem;color:#94a3b8;">
+                <?= $totalRemindersSent ?> total reminder<?= $totalRemindersSent !== 1 ? 's' : '' ?> sent across all annual_3yr stages · No penalty applies to any stage.
+            </div>
+            <?php else: ?>
+            <div style="text-align:center;padding:24px 14px;color:#94a3b8;font-size:.78rem;">
+                <i class="bi bi-bell-slash" style="font-size:1.8rem;display:block;margin-bottom:.5rem;opacity:.35;"></i>
+                No reminders sent yet. Reminders can be sent from Records Management or Payments History for Notification / Warning / Overdue records.
+            </div>
+            <?php endif; ?>
         </div>
     </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-map me-1 text-warning"></i>Cemetery Occupancy by Section</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($sectionLabels)): ?><canvas id="occupancyChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-map"></i><p>No section data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-bars-progress me-1 text-secondary"></i>Space Utilisation by Section</div>
-            <div class="card-body">
-                <?php if (!empty($sectionLabels)):
-                    foreach ($sectionLabels as $i => $sLbl):
-                        $tot=($sectionUsed[$i]??0)+($sectionAvail[$i]??0);
-                        $pct=$tot>0?round(($sectionUsed[$i]/$tot)*100):0;
-                        $clr=$pct>=90?'var(--ana-red)':($pct>=70?'var(--ana-amber)':'var(--ana-green)');
-                ?>
-                <div class="mb-2">
-                    <div class="d-flex justify-content-between mb-1">
-                        <span style="font-size:.77rem;font-weight:600;"><?php echo htmlspecialchars($sLbl); ?></span>
-                        <span style="font-size:.71rem;color:var(--ana-muted);"><?php echo $sectionUsed[$i]; ?>/<?php echo $tot; ?> (<?php echo $pct; ?>%)</span>
-                    </div>
-                    <div class="ana-progress"><div class="ana-progress-bar" style="width:<?php echo $pct; ?>%;background:<?php echo $clr; ?>;"></div></div>
-                </div>
-                <?php endforeach; else: ?>
-                <div class="chart-empty"><i class="fas fa-map"></i><p>No cemetery section data.</p></div>
-                <?php endif; ?>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-7">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-triangle-exclamation me-1 text-danger"></i>Top Unpaid Clients</span>
-                <a href="?section=payment" class="btn btn-sm btn-outline-danger" style="font-size:.72rem;padding:.25rem .65rem;border-radius:8px;">View All</a>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>#</th><th>Record</th><th>Deceased</th><th>Payer</th><th class="text-end">Balance</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($topUnpaid)): foreach ($topUnpaid as $i => $r): ?>
-                        <tr>
-                            <td class="text-muted"><?php echo $i+1; ?></td>
-                            <td><strong style="color:#4c1d95;font-size:.78rem;"><?php echo htmlspecialchars($r['record_code']); ?></strong></td>
-                            <td><?php echo htmlspecialchars($r['deceased_name']); ?></td>
-                            <td><?php echo htmlspecialchars($r['payer_name']??'—'); ?></td>
-                            <td class="text-end fw-bold text-danger mono">₱<?php echo number_format(floatval($r['balance']),2); ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="5" class="text-center py-4 text-muted">No unpaid clients found.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-5">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-receipt me-1 text-success"></i>Recent Payments</span>
-                <a href="payments_history.php" class="btn btn-sm btn-outline-success" style="font-size:.72rem;padding:.25rem .65rem;border-radius:8px;">View All</a>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>Payer</th><th>Type</th><th class="text-end">Amount</th><th>Date</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($recentPayments)): foreach ($recentPayments as $p): ?>
-                        <tr>
-                            <td style="font-size:.79rem;"><?php echo htmlspecialchars($p['payer_name']??'—'); ?></td>
-                            <td><span class="badge bg-light text-dark border" style="font-size:.65rem;"><?php echo htmlspecialchars($p['particulars']??'—'); ?></span></td>
-                            <td class="text-end fw-bold text-success mono" style="font-size:.79rem;">₱<?php echo number_format(floatval($p['amount']),2); ?></td>
-                            <td style="font-size:.7rem;color:var(--ana-muted);"><?php echo !empty($p['date_paid'])?date('M j',strtotime($p['date_paid'])):'—'; ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="4" class="text-center py-4 text-muted">No recent payments.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
 
-<!-- ══════════════════════════════════════════════════════════════
-     BURIAL ANALYTICS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'burial'): ?>
-<div class="sec-title"><i class="fas fa-cross text-primary"></i>Burial Analytics</div>
-
-<!-- Burial KPIs -->
-<div class="row g-3 mb-3">
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Total Interments</div>
-                <div class="kpi-value"><?php echo number_format($totalBurials); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-green);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">This Year</div>
-                <div class="kpi-value text-success"><?php echo number_format(array_sum($monthlyBurials)); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-amber);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">New Records</div>
-                <div class="kpi-value" style="color:var(--ana-amber);"><?php echo number_format(array_sum($monthlyRecords)); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Exhumations</div>
-                <div class="kpi-value text-danger"><?php echo number_format($exhumeTotal); ?></div>
-            </div>
+    <div class="db-card">
+        <div class="db-card-header"><h6 class="db-card-title"><i class="bi bi-clipboard2-pulse-fill" style="color:#7c3aed;"></i> Compliance Funnel</h6></div>
+        <div class="db-card-body"><div style="position:relative;height:230px;"><canvas id="complianceFunnelChart"></canvas></div></div>
+        <div class="summary-row">
+            <div class="sr-item"><i class="bi bi-info-circle"></i> How the active book distributes across the LGU notification stages — a wide base of Active with a small Delinquent tip is the healthy shape.</div>
         </div>
     </div>
 </div>
 
-<div class="row g-3">
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-primary"></i>Monthly Burials — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:250px;"><canvas id="burialMonthlyChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-circle-nodes me-1 text-warning"></i>By Grave Type</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:250px;">
-                    <?php if (!empty($burialByType)): ?><canvas id="burialTypeChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-cross"></i><p>No grave type data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-success"></i>Yearly Burial Trend</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($burialYearly)): ?><canvas id="burialYearlyChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-chart-line"></i><p>No yearly burial data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-map-marked me-1 text-danger"></i>Burials by Block</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($burialBySection)): ?><canvas id="burialBlockChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-map"></i><p>No block data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-indigo"></i>New Records Added vs Burials — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:200px;"><canvas id="burialVsRecordsChart"></canvas></div></div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
+</div><!-- /db-wrap -->
+</div><!-- /db-page -->
 
-<!-- ══════════════════════════════════════════════════════════════
-     REVENUE ANALYTICS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'revenue'): ?>
-<div class="sec-title"><i class="fas fa-peso-sign text-success"></i>Revenue Analytics</div>
+<!-- ═══════════════════════════════════════
+     EXPORT TOAST (feedback for PDF/CSV generation)
+═══════════════════════════════════════ -->
+<div class="export-toast" id="exportToast"><i class="bi bi-check-circle-fill"></i><span id="exportToastText">Done</span></div>
 
-<div class="row g-3 mb-3">
-    <?php
-    $yearRevenue = array_sum($monthlyRevenue);
-    $lastMonthRev = $filterYear === $currentYear ? $monthlyRevenue[date('n')-2] ?? 0 : 0;
-    $thisMonthRev = $filterYear === $currentYear ? $monthlyRevenue[date('n')-1] ?? 0 : 0;
-    $topMonth = array_search(max($monthlyRevenue), $monthlyRevenue);
-    ?>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-green);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Year Total</div>
-                <div class="kpi-value text-success" style="font-size:1.3rem;">₱<?php echo $yearRevenue>=1000000?number_format($yearRevenue/1000000,2).'M':number_format($yearRevenue,0); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">This Month</div>
-                <div class="kpi-value" style="font-size:1.3rem;color:var(--ana-blue);">₱<?php echo number_format($thisMonthRev,0); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-purple);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Avg. Payment</div>
-                <div class="kpi-value" style="font-size:1.3rem;color:var(--ana-purple);">₱<?php echo number_format($avgPayment,0); ?></div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-amber);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Peak Month</div>
-                <div class="kpi-value" style="font-size:1.3rem;color:var(--ana-amber);"><?php echo $monthLabels[$topMonth]; ?></div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<div class="row g-3">
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-area me-1 text-success"></i>Monthly Revenue — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:250px;"><canvas id="revMonthlyChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-pie me-1 text-info"></i>Quarterly Revenue</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:250px;"><canvas id="revQuarterlyChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-primary"></i>Year-over-Year Revenue</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($revenueGrowth)): ?><canvas id="revYoyChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-chart-line"></i><p>No multi-year data yet.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-tags me-1 text-warning"></i>Revenue by Payment Type</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($typeLabels)): ?><canvas id="revTypeChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-tags"></i><p>No payment type data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <!-- Fee Breakdown Table -->
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-table me-1 text-secondary"></i>Fee Breakdown by Month — <?php echo $filterYear; ?></div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead>
-                            <tr>
-                                <th>Fee Type</th>
-                                <?php foreach ($monthLabels as $ml): ?><th class="text-end"><?php echo $ml; ?></th><?php endforeach; ?>
-                                <th class="text-end">Total</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                        <?php if (!empty($feeBreakdown)): foreach ($feeBreakdown as $type => $byMonth):
-                            $rowTotal = array_sum($byMonth); ?>
-                        <tr>
-                            <td style="font-weight:600;font-size:.79rem;"><?php echo htmlspecialchars($type); ?></td>
-                            <?php for ($m=0; $m<12; $m++): $val=$byMonth[$m]??0; ?>
-                            <td class="text-end mono" style="font-size:.75rem;<?php echo $val>0?'color:var(--ana-green);':'color:#cbd5e1;'; ?>">
-                                <?php echo $val>0?'₱'.number_format($val,0):'—'; ?>
-                            </td>
-                            <?php endfor; ?>
-                            <td class="text-end fw-bold mono" style="color:var(--ana-blue);">₱<?php echo number_format($rowTotal,0); ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="14" class="text-center py-4 text-muted">No fee breakdown data.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     PAYMENT ANALYTICS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'payment'): ?>
-<div class="sec-title"><i class="fas fa-credit-card text-primary"></i>Payment Analytics</div>
-
-<div class="row g-3 mb-3">
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-green);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Confirmed</div><div class="kpi-value text-success"><?php echo number_format($piePaid); ?></div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-amber);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Partial</div><div class="kpi-value" style="color:var(--ana-amber);"><?php echo number_format($piePartial); ?></div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Unpaid</div><div class="kpi-value text-danger"><?php echo number_format($pieUnpaid); ?></div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-indigo);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Avg. Payment</div><div class="kpi-value" style="color:var(--ana-indigo);font-size:1.2rem;">₱<?php echo number_format($avgPayment,0); ?></div></div>
-        </div>
-    </div>
-</div>
-
-<div class="row g-3">
-    <div class="col-lg-5">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-circle-half-stroke me-1 text-warning"></i>Payment Status Distribution</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:240px;"><canvas id="pmtStatusChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-7">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-calendar-week me-1 text-primary"></i>Payments by Day of Week</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:240px;"><canvas id="pmtDowChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-success"></i>Daily Payment Activity (Last 30 Days)</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:200px;">
-                    <?php if (!empty($paymentTrend)): ?><canvas id="pmtDailyChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-chart-line"></i><p>No payment activity in the last 30 days.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <!-- Unpaid clients full table -->
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-triangle-exclamation me-1 text-danger"></i>Clients with Outstanding Balances</span>
-                <span class="badge bg-danger"><?php echo count($topUnpaid); ?> shown</span>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>#</th><th>Record</th><th>Deceased</th><th>Payer</th><th>Location</th><th class="text-end">Due</th><th class="text-end">Paid</th><th class="text-end">Balance</th><th>Action</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($topUnpaid)):
-                            $grandBal = array_sum(array_column($topUnpaid,'balance'));
-                            foreach ($topUnpaid as $i => $r): ?>
-                        <tr>
-                            <td class="text-muted"><?php echo $i+1; ?></td>
-                            <td><strong style="color:#4c1d95;font-size:.77rem;"><?php echo htmlspecialchars($r['record_code']); ?></strong></td>
-                            <td><?php echo htmlspecialchars($r['deceased_name']); ?></td>
-                            <td><?php echo htmlspecialchars($r['payer_name']??'—'); ?></td>
-                            <td style="font-size:.74rem;">Blk <?php echo htmlspecialchars($r['block']??'—'); ?> · Lot <?php echo htmlspecialchars($r['lot']??'—'); ?></td>
-                            <td class="text-end mono">₱<?php echo number_format(floatval($r['total_due']??0),2); ?></td>
-                            <td class="text-end text-success mono">₱<?php echo number_format(floatval($r['total_paid']??0),2); ?></td>
-                            <td class="text-end fw-bold text-danger mono">₱<?php echo number_format(floatval($r['balance']),2); ?></td>
-                            <td>
-                                <a href="add_payment.php?record_id=<?php echo (int)$r['id']; ?>" class="btn btn-sm" style="background:#d1fae5;color:#065f46;font-size:.7rem;padding:2px 8px;border-radius:6px;">
-                                    <i class="fas fa-plus-circle"></i> Pay
-                                </a>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                        <tr style="background:#fef2f2;">
-                            <td colspan="7" class="text-end fw-bold text-danger">Total Outstanding:</td>
-                            <td class="text-end fw-bold text-danger mono" style="font-size:1rem;">₱<?php echo number_format($grandBal,2); ?></td>
-                            <td></td>
-                        </tr>
-                        <?php else: ?>
-                        <tr><td colspan="9" class="text-center py-5 text-muted"><i class="fas fa-check-circle fa-2x mb-2 d-block text-success opacity-50"></i>No unpaid clients found!</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     DUE & OVERDUE MONITORING
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'due_overdue'): ?>
-<div class="sec-title"><i class="fas fa-clock-rotate-left text-danger"></i>Due & Overdue Monitoring</div>
-
-<div class="row g-3 mb-3">
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-amber);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Due This Week</div>
-                <div class="kpi-value" style="color:var(--ana-amber);"><?php echo number_format($dueThisWeek); ?></div>
-                <div class="kpi-sub">pending payments</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Due This Month</div>
-                <div class="kpi-value" style="color:var(--ana-blue);"><?php echo number_format($dueThisMonth); ?></div>
-                <div class="kpi-sub">pending payments</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Overdue Count</div>
-                <div class="kpi-value text-danger"><?php echo number_format($overdueCount); ?></div>
-                <div class="kpi-sub">with outstanding balance</div>
-            </div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-purple);">
-            <div class="card-body text-center py-3">
-                <div class="kpi-label">Avg. Delay</div>
-                <div class="kpi-value" style="color:var(--ana-purple);"><?php echo number_format($avgDelayDays); ?><small style="font-size:.7rem;font-weight:500;"> days</small></div>
-                <div class="kpi-sub">from burial date</div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<div class="row g-3">
-    <div class="col-lg-7">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-danger"></i>Overdue Records by Month — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:230px;"><canvas id="overdueMonthChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-5">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-trophy me-1 text-warning"></i>Frequent Late Payers</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>#</th><th>Payer Name</th><th class="text-center">Late Count</th><th>Last Payment</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($latePayers)): foreach ($latePayers as $i => $lp): ?>
-                        <tr>
-                            <td class="text-muted"><?php echo $i+1; ?></td>
-                            <td><?php echo htmlspecialchars($lp['payer_name']??'—'); ?></td>
-                            <td class="text-center"><span class="badge bg-danger bg-opacity-10 text-danger"><?php echo (int)$lp['late_count']; ?>x late</span></td>
-                            <td style="font-size:.73rem;color:var(--ana-muted);"><?php echo !empty($lp['last_payment'])?date('M j, Y',strtotime($lp['last_payment'])):'—'; ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="4" class="text-center py-4 text-muted"><i class="fas fa-check-circle text-success"></i> No frequent late payers.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-warning"></i>Overdue vs Due vs Confirmed — <?php echo $filterYear; ?> Monthly</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:210px;"><canvas id="dueVsOverdueChart"></canvas></div></div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     SPACE AVAILABILITY
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'space'): ?>
-<div class="sec-title"><i class="fas fa-map text-warning"></i>Cemetery Space Availability</div>
-<?php $occPct = $totalSlots>0?round(($usedSlots/$totalSlots)*100,1):0; ?>
-<?php if ($occPct >= 90): ?>
-<div class="ana-alert bg-danger bg-opacity-10 text-danger border border-danger border-opacity-25">
-    <i class="fas fa-triangle-exclamation"></i>
-    <strong>Critical:</strong> Cemetery is <?php echo $occPct; ?>% occupied. Immediate planning required.
-</div>
-<?php elseif ($occPct >= 70): ?>
-<div class="ana-alert bg-warning bg-opacity-10 text-warning border border-warning border-opacity-25">
-    <i class="fas fa-exclamation-circle"></i>
-    <strong>Warning:</strong> Cemetery is <?php echo $occPct; ?>% occupied. Consider expanding or planning new sections.
-</div>
-<?php endif; ?>
-
-<div class="row g-3 mb-3">
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Total Slots</div><div class="kpi-value"><?php echo number_format($totalSlots); ?></div></div>
-        </div>
-    </div>
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Occupied</div><div class="kpi-value text-danger"><?php echo number_format($usedSlots); ?></div></div>
-        </div>
-    </div>
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-green);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Available</div><div class="kpi-value text-success"><?php echo number_format($availableSlots); ?></div></div>
-        </div>
-    </div>
-</div>
-
-<div class="row g-3">
-    <div class="col-lg-7">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-warning"></i>Slots by Section</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:280px;">
-                    <?php if (!empty($sectionLabels)): ?><canvas id="spaceBarChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-map"></i><p>No section data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-5">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-circle me-1 text-info"></i>Overall Occupancy</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:180px;">
-                    <?php if ($totalSlots>0): ?><canvas id="spaceDonutChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-circle"></i><p>No slot data.</p></div>
-                    <?php endif; ?>
-                </div>
-                <div class="text-center mt-2">
-                    <span class="fw-bold" style="font-size:1.4rem;"><?php echo $occPct; ?>%</span>
-                    <span class="text-muted" style="font-size:.82rem;"> occupied</span>
-                </div>
-            </div>
-        </div>
-    </div>
-    <?php if (!empty($sectionLabels)): ?>
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-exclamation-triangle me-1 text-danger"></i>Nearly Full Sections (≥70% occupied)</div>
-            <div class="card-body">
-                <?php
-                $nearlyFull = [];
-                foreach ($sectionLabels as $i => $sLbl) {
-                    $tot=($sectionUsed[$i]??0)+($sectionAvail[$i]??0);
-                    $pct=$tot>0?round(($sectionUsed[$i]/$tot)*100):0;
-                    if ($pct >= 70) $nearlyFull[] = ['name'=>$sLbl,'used'=>$sectionUsed[$i],'total'=>$tot,'pct'=>$pct];
-                }
-                if (!empty($nearlyFull)): usort($nearlyFull,fn($a,$b)=>$b['pct']<=>$a['pct']);
-                foreach ($nearlyFull as $sec):
-                    $clr=$sec['pct']>=90?'danger':($sec['pct']>=80?'warning':'info'); ?>
-                <div class="mb-2">
-                    <div class="d-flex justify-content-between mb-1">
-                        <span style="font-weight:700;font-size:.82rem;"><?php echo htmlspecialchars($sec['name']); ?></span>
-                        <span class="badge bg-<?php echo $clr; ?>"><?php echo $sec['pct']; ?>% full · <?php echo $sec['used']; ?>/<?php echo $sec['total']; ?> slots</span>
-                    </div>
-                    <div class="ana-progress">
-                        <div class="ana-progress-bar" style="width:<?php echo $sec['pct']; ?>%;background:var(--ana-<?php echo $sec['pct']>=90?'red':($sec['pct']>=80?'amber':'blue'); ?>);"></div>
-                    </div>
-                </div>
-                <?php endforeach; else: ?>
-                <div class="text-center py-3 text-success"><i class="fas fa-check-circle me-2"></i>No sections are nearly full — good capacity available.</div>
-                <?php endif; ?>
-            </div>
-        </div>
-    </div>
-    <?php endif; ?>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     EXPIRING RECORDS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'expiring'): ?>
-<div class="sec-title"><i class="fas fa-hourglass-half text-warning"></i>Expiring Records</div>
-<p class="text-muted mb-3" style="font-size:.83rem;">Records whose latest paid coverage year is at or before next year.</p>
-<?php $expiredCount = count(array_filter($expiringRecords,fn($r)=>(int)($r['last_coverage']??0)<$currentYear));
-$expiringCount = count($expiringRecords) - $expiredCount; ?>
-<div class="row g-3 mb-3">
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Expired</div><div class="kpi-value text-danger"><?php echo $expiredCount; ?></div><div class="kpi-sub">coverage year passed</div></div>
-        </div>
-    </div>
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-amber);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Expiring Soon</div><div class="kpi-value" style="color:var(--ana-amber);"><?php echo $expiringCount; ?></div><div class="kpi-sub">within next year</div></div>
-        </div>
-    </div>
-    <div class="col-md-4">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Total Shown</div><div class="kpi-value" style="color:var(--ana-blue);"><?php echo count($expiringRecords); ?></div><div class="kpi-sub">records listed</div></div>
-        </div>
-    </div>
-</div>
-<div class="card chart-card">
-    <div class="card-header d-flex justify-content-between align-items-center">
-        <span>Records Expiring Soon — sorted by coverage year</span>
-        <span class="badge bg-warning text-dark"><?php echo count($expiringRecords); ?> records</span>
-    </div>
-    <div class="card-body p-0">
-        <div class="table-responsive">
-            <table class="ana-table">
-                <thead><tr><th>#</th><th>Record Code</th><th>Deceased</th><th>Payer</th><th>Contact</th><th>Location</th><th class="text-center">Last Coverage</th><th>Status</th><th>Action</th></tr></thead>
-                <tbody>
-                <?php if (!empty($expiringRecords)): foreach ($expiringRecords as $i => $r):
-                    $coverage=(int)($r['last_coverage']??0);
-                    $isExpired=$coverage<$currentYear;
-                    $badge=$isExpired?'<span class="badge bg-danger">Expired</span>':'<span class="badge bg-warning text-dark">Expiring Soon</span>'; ?>
-                <tr <?php echo $isExpired?'style="background:#fff1f2;"':''; ?>>
-                    <td class="text-muted"><?php echo $i+1; ?></td>
-                    <td><strong style="color:#4c1d95;font-size:.77rem;"><?php echo htmlspecialchars($r['record_code']); ?></strong></td>
-                    <td><?php echo htmlspecialchars($r['deceased_name']); ?></td>
-                    <td><?php echo htmlspecialchars($r['payer_name']??'—'); ?></td>
-                    <td style="font-size:.74rem;"><?php echo htmlspecialchars($r['payer_contact']??'—'); ?></td>
-                    <td style="font-size:.74rem;">Blk <?php echo htmlspecialchars($r['block']??'—'); ?> · Lot <?php echo htmlspecialchars($r['lot']??'—'); ?></td>
-                    <td class="text-center fw-bold"><?php echo $coverage?:'—'; ?></td>
-                    <td><?php echo $badge; ?></td>
-                    <td>
-                        <a href="reminders.php?record_id=<?php echo (int)$r['id']; ?>" class="btn btn-sm" style="background:#eff6ff;color:#1a56db;font-size:.7rem;padding:2px 8px;border-radius:6px;">
-                            <i class="fas fa-bell"></i> Remind
-                        </a>
-                    </td>
-                </tr>
-                <?php endforeach; else: ?>
-                <tr><td colspan="9" class="text-center py-5 text-muted"><i class="fas fa-check-circle fa-2x mb-2 d-block text-success opacity-50"></i>No expiring records found.</td></tr>
-                <?php endif; ?>
-                </tbody>
-            </table>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     STAFF PERFORMANCE
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'staff'): ?>
-<div class="sec-title"><i class="fas fa-users-cog text-primary"></i>Staff Performance — <?php echo $filterYear; ?></div>
-<div class="row g-3">
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-primary"></i>Records Added &amp; Revenue Collected per Staff</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:260px;">
-                    <?php if (!empty($staffPerf)): ?><canvas id="staffChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-users"></i><p>No staff data for <?php echo $filterYear; ?>.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-trophy me-1 text-warning"></i>Top Performers</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>Staff</th><th class="text-end">Collected</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($staffPerf)): foreach (array_slice($staffPerf,0,5) as $i => $s): ?>
-                        <tr>
-                            <td>
-                                <div style="font-size:.8rem;font-weight:700;"><?php echo htmlspecialchars($s['name']??$s['email']); ?></div>
-                                <div style="font-size:.69rem;color:var(--ana-muted);"><?php echo (int)$s['records_added']; ?> records · <?php echo (int)$s['payments_processed']; ?> payments</div>
-                            </td>
-                            <td class="text-end fw-bold text-success mono" style="font-size:.8rem;">₱<?php echo number_format(floatval($s['total_collected']),0); ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="2" class="text-center py-4 text-muted">No staff data.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <!-- Activity Logs -->
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-clock-rotate-left me-1 text-info"></i>Recent Records Added</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>Record</th><th>Deceased</th><th>Added By</th><th>Date</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($recentRecords)): foreach ($recentRecords as $rr): ?>
-                        <tr>
-                            <td><strong style="color:#4c1d95;font-size:.76rem;"><?php echo htmlspecialchars($rr['record_code']); ?></strong></td>
-                            <td style="font-size:.79rem;"><?php echo htmlspecialchars($rr['deceased_name']); ?></td>
-                            <td style="font-size:.72rem;color:var(--ana-muted);"><?php echo htmlspecialchars($rr['added_by']??'—'); ?></td>
-                            <td style="font-size:.7rem;color:var(--ana-muted);"><?php echo !empty($rr['created_at'])?date('M j',strtotime($rr['created_at'])):'—'; ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="4" class="text-center py-3 text-muted">No records.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-receipt me-1 text-success"></i>Recent Payments Processed</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>OR#</th><th>Payer</th><th class="text-end">Amount</th><th>By</th></tr></thead>
-                        <tbody>
-                        <?php if (!empty($recentPaidPayments)): foreach ($recentPaidPayments as $pp): ?>
-                        <tr>
-                            <td style="font-size:.75rem;font-weight:700;color:var(--ana-blue);"><?php echo htmlspecialchars($pp['or_number']??'—'); ?></td>
-                            <td style="font-size:.79rem;"><?php echo htmlspecialchars($pp['payer_name']??'—'); ?></td>
-                            <td class="text-end text-success mono" style="font-size:.78rem;">₱<?php echo number_format(floatval($pp['amount']),2); ?></td>
-                            <td style="font-size:.7rem;color:var(--ana-muted);"><?php echo htmlspecialchars($pp['processed_by']??'—'); ?></td>
-                        </tr>
-                        <?php endforeach; else: ?>
-                        <tr><td colspan="4" class="text-center py-3 text-muted">No payments.</td></tr>
-                        <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     DEMOGRAPHIC ANALYTICS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'demographic'): ?>
-<div class="sec-title"><i class="fas fa-people-group text-info"></i>Demographic Analytics</div>
-<div class="row g-3">
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-venus-mars me-1 text-info"></i>By Gender</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:220px;">
-                    <?php if (!empty($byGender)): ?><canvas id="genderChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-venus-mars"></i><p>Gender data unavailable.<br><small>Requires a <code>gender</code> column in <code>cemetery_records</code>.</small></p></div>
-                    <?php endif; ?>
-                </div>
-                <?php if (!empty($byGender)): ?>
-                <div class="mt-3">
-                    <?php foreach ($byGender as $g): ?>
-                    <div class="d-flex justify-content-between py-1 border-bottom">
-                        <span style="font-size:.8rem;font-weight:600;"><?php echo htmlspecialchars($g['g']); ?></span>
-                        <span class="badge bg-light text-dark border"><?php echo number_format((int)$g['c']); ?> records</span>
-                    </div>
-                    <?php endforeach; ?>
-                </div>
-                <?php endif; ?>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-birthday-cake me-1 text-warning"></i>By Age Group</div>
-            <div class="card-body">
-                <div class="chart-empty" style="min-height:220px;">
-                    <i class="fas fa-birthday-cake"></i>
-                    <p>Age data unavailable.<br><small>Requires <code>deceased_birth_date</code> &amp; <code>deceased_death_date</code> columns.</small></p>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-church me-1 text-secondary"></i>By Religion</div>
-            <div class="card-body">
-                <div class="chart-empty" style="min-height:220px;">
-                    <i class="fas fa-church"></i>
-                    <p>Religion data unavailable.<br><small>Requires a <code>religion</code> column in <code>cemetery_records</code>.</small></p>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-map-marker-alt me-1 text-danger"></i>Burials by Block</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:220px;">
-                    <?php if (!empty($burialBySection)): ?><canvas id="demoBlockChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-map"></i><p>No block data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-layer-group me-1 text-purple"></i>By Grave Type</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:220px;">
-                    <?php if (!empty($burialByType)): ?><canvas id="demoTypeChart"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-cross"></i><p>No grave type data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     NOTIFICATION ANALYTICS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'notifications'): ?>
-<div class="sec-title"><i class="fas fa-bell text-warning"></i>Notification Analytics — <?php echo $filterYear; ?></div>
-
-<div class="row g-3 mb-3">
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-blue);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Total Sent</div><div class="kpi-value" style="color:var(--ana-blue);"><?php echo number_format($totalNotifSent); ?></div><div class="kpi-sub"><?php echo $filterYear; ?> reminders</div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-red);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Unread</div><div class="kpi-value text-danger"><?php echo number_format($unreadNotifs); ?></div><div class="kpi-sub">pending response</div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-green);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Read</div><div class="kpi-value text-success"><?php echo number_format($readNotifs); ?></div><div class="kpi-sub">responded</div></div>
-        </div>
-    </div>
-    <div class="col-6 col-md-3">
-        <div class="card kpi-card" style="border-top:3px solid var(--ana-purple);">
-            <div class="card-body text-center py-3"><div class="kpi-label">Response Rate</div><div class="kpi-value" style="color:var(--ana-purple);"><?php echo $responseRate; ?>%</div><div class="kpi-sub">read / sent</div></div>
-        </div>
-    </div>
-</div>
-
-<div class="row g-3">
-    <div class="col-lg-8">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-primary"></i>Reminders Sent by Month — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:230px;"><canvas id="notifMonthChart"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-4">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-circle-half-stroke me-1 text-success"></i>Read vs Unread</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:180px;"><canvas id="notifStatusChart"></canvas></div>
-                <div class="text-center mt-2">
-                    <span class="fw-bold" style="font-size:1.3rem;"><?php echo $responseRate; ?>%</span>
-                    <span class="text-muted" style="font-size:.8rem;"> response rate</span>
-                </div>
-            </div>
-        </div>
-    </div>
-    <?php if (!empty($notifByType)): ?>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-tags me-1 text-info"></i>Notifications by Type</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>Type</th><th class="text-end">Count</th><th>Share</th></tr></thead>
-                        <tbody>
-                        <?php $totalN=array_sum(array_column($notifByType,'c'));
-                        foreach ($notifByType as $nt):
-                            $share=$totalN>0?round(($nt['c']/$totalN)*100):0; ?>
-                        <tr>
-                            <td><span class="notif-type-pill"><?php echo htmlspecialchars($nt['type']??'General'); ?></span></td>
-                            <td class="text-end fw-bold"><?php echo number_format((int)$nt['c']); ?></td>
-                            <td>
-                                <div class="d-flex align-items-center gap-2">
-                                    <div class="ana-progress flex-grow-1"><div class="ana-progress-bar" style="width:<?php echo $share; ?>%;background:var(--ana-blue);"></div></div>
-                                    <span style="font-size:.72rem;min-width:32px;"><?php echo $share; ?>%</span>
-                                </div>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-pie me-1 text-warning"></i>By Type — Visual</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:230px;"><canvas id="notifTypeChart"></canvas></div></div>
-        </div>
-    </div>
-    <?php endif; ?>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     TREND ANALYSIS
-══════════════════════════════════════════════════════════════ -->
-<?php if ($section === 'trends'): ?>
-<div class="sec-title"><i class="fas fa-arrow-trend-up text-green"></i>Trend Analysis</div>
-<p class="text-muted mb-3" style="font-size:.83rem;">Multi-year trends in burials, revenue, and cemetery utilization.</p>
-
-<div class="row g-3">
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-primary"></i>Monthly Burial Trend — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:220px;"><canvas id="trendBurialMonthly"></canvas></div></div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-bar me-1 text-success"></i>Yearly Burial Growth</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($trendBurials)): ?><canvas id="trendBurialYearly"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-chart-bar"></i><p>No multi-year burial data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-lg-6">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-area me-1 text-green"></i>Revenue Growth (Year-over-Year)</span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body">
-                <div class="chart-wrap" style="height:210px;">
-                    <?php if (!empty($trendRevenue)): ?><canvas id="trendRevenueYearly"></canvas><?php else: ?>
-                    <div class="chart-empty"><i class="fas fa-chart-area"></i><p>No multi-year revenue data.</p></div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-    </div>
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="fas fa-chart-line me-1 text-purple"></i>Monthly Revenue vs Burials — Dual Axis — <?php echo $filterYear; ?></span>
-                <span class="live-badge"><span class="live-dot"></span>LIVE</span>
-            </div>
-            <div class="card-body"><div class="chart-wrap" style="height:230px;"><canvas id="trendDualAxis"></canvas></div></div>
-        </div>
-    </div>
-    <!-- Summary Table -->
-    <div class="col-12">
-        <div class="card chart-card">
-            <div class="card-header"><i class="fas fa-table me-1 text-secondary"></i>Year-over-Year Summary</div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="ana-table">
-                        <thead><tr><th>Year</th><th class="text-end">Burials</th><th class="text-end">Revenue</th><th class="text-end">YoY Burial Δ</th><th class="text-end">YoY Revenue Δ</th></tr></thead>
-                        <tbody>
-                        <?php
-                        $burialMap=array_column($trendBurials,'c','yr');
-                        $revenueMap=array_column($trendRevenue,'t','yr');
-                        $allYears=array_unique(array_merge(array_keys($burialMap),array_keys($revenueMap)));
-                        sort($allYears);
-                        foreach ($allYears as $idx=>$yr):
-                            $b=(int)($burialMap[$yr]??0);
-                            $r=floatval($revenueMap[$yr]??0);
-                            $prevYr=$allYears[$idx-1]??null;
-                            $prevB=$prevYr?(int)($burialMap[$prevYr]??0):null;
-                            $prevR=$prevYr?floatval($revenueMap[$prevYr]??0):null;
-                            $bDelta=$prevB!==null&&$prevB>0?round((($b-$prevB)/$prevB)*100,1):null;
-                            $rDelta=$prevR!==null&&$prevR>0?round((($r-$prevR)/$prevR)*100,1):null;
-                        ?>
-                        <tr <?php echo $yr==$filterYear?'style="background:#eff6ff;font-weight:700;"':''; ?>>
-                            <td><strong><?php echo $yr; ?><?php echo $yr==$filterYear?' <span class="badge bg-primary" style="font-size:.6rem;">Current</span>':''; ?></strong></td>
-                            <td class="text-end mono"><?php echo number_format($b); ?></td>
-                            <td class="text-end mono text-success">₱<?php echo number_format($r,0); ?></td>
-                            <td class="text-end">
-                                <?php if ($bDelta!==null): ?>
-                                <span class="kpi-trend <?php echo $bDelta>=0?'up':'down'; ?>"><?php echo $bDelta>=0?'+':''; ?><?php echo $bDelta; ?>%</span>
-                                <?php else: echo '<span class="text-muted">—</span>'; endif; ?>
-                            </td>
-                            <td class="text-end">
-                                <?php if ($rDelta!==null): ?>
-                                <span class="kpi-trend <?php echo $rDelta>=0?'up':'down'; ?>"><?php echo $rDelta>=0?'+':''; ?><?php echo $rDelta; ?>%</span>
-                                <?php else: echo '<span class="text-muted">—</span>'; endif; ?>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<!-- ══════════════════════════════════════════════════════════════
-     CHART.JS + ALL CHART INITIALIZATION
-══════════════════════════════════════════════════════════════ -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<!-- ═══════════════════════════════════════
+     CHARTS JS
+═══════════════════════════════════════ -->
 <script>
-// ── Global palette ────────────────────────────────────────────────────────────
-const PAL = {
-    blue:    '#1a56db', blueA:    'rgba(26,86,219,.13)',
-    green:   '#16a34a', greenA:   'rgba(22,163,74,.13)',
-    red:     '#dc2626', redA:     'rgba(220,38,38,.13)',
-    yellow:  '#d97706', yellowA:  'rgba(217,119,6,.13)',
-    purple:  '#7c3aed', purpleA:  'rgba(124,58,237,.13)',
-    teal:    '#0891b2', tealA:    'rgba(8,145,178,.13)',
-    pink:    '#db2777', pinkA:    'rgba(219,39,119,.13)',
-    indigo:  '#4f46e5', indigoA:  'rgba(79,70,229,.13)',
-    multi: ['#1a56db','#16a34a','#d97706','#dc2626','#7c3aed','#0891b2','#db2777','#4f46e5','#65a30d','#d946ef','#f97316','#06b6d4'],
-};
-const MONTH_LABELS  = <?php echo json_encode($monthLabels); ?>;
-const CURRENT_YEAR  = <?php echo $filterYear; ?>;
+const CHART_MONTHS  = <?= json_encode($chartMonths) ?>;
+const CHART_REVENUE = <?= json_encode($chartRevenueValues) ?>;
+const CHART_RECORDS = <?= json_encode($chartRecordValues) ?>;
+const MON_ACTIVE    = <?= (int)$monCounts['active'] ?>;
+const MON_NOTIF     = <?= (int)$monCounts['notification'] ?>;
+const MON_WARN      = <?= (int)$monCounts['warning'] ?>;
+const MON_OVERDUE   = <?= (int)$monCounts['overdue'] ?>;
+const MON_DELINQ    = <?= (int)$monCounts['delinquent_pending'] ?>;
+const REV_TYPES     = <?= json_encode(array_column($revenueByType, 'particulars')) ?>;
+const REV_TOTALS    = <?= json_encode(array_map(fn($r) => floatval($r['total']), $revenueByType)) ?>;
+const GRAVE_LABELS  = <?= json_encode(array_column($graveTypes, 'grave_type')) ?>;
+const GRAVE_COUNTS  = <?= json_encode(array_column($graveTypes, 'cnt')) ?>;
+const PT_NICHE      = <?= json_encode($paymentTypeTrend['New Niche']       ?? []) ?>;
+const PT_MAINT      = <?= json_encode($paymentTypeTrend['Maintenance Fee'] ?? []) ?>;
+const PT_EXHUME     = <?= json_encode($paymentTypeTrend['Exhume']          ?? []) ?>;
+const COLL_NICHE_PAID = <?= $nicheTotalPaid ?>;
+const COLL_NICHE_BAL  = <?= max(0, $nicheTotalDue - $nicheTotalPaid) ?>;
+const COLL_MAINT_PAID = <?= $maintTotalPaid ?>;
+const COLL_MAINT_BAL  = <?= max(0, $maintTotalDue - $maintTotalPaid) ?>;
+const DELINQ_NEW        = <?= json_encode($delinqNewFlags) ?>;
+const DELINQ_CUMULATIVE = <?= json_encode($delinqCumulative) ?>;
+const CHART_YEARS          = <?= json_encode($yearlyLabels) ?>;
+const CHART_YEARLY_REVENUE = <?= json_encode($yearlyCollectionValues) ?>;
 
-Chart.defaults.font.family = "'Plus Jakarta Sans', sans-serif";
+// ── Data exposed purely for the Export (PDF/CSV) feature ──────────────
+const AGING_LABELS          = <?= json_encode(array_keys($agingBuckets)) ?>;
+const AGING_COUNTS          = <?= json_encode(array_values($agingBuckets)) ?>;
+const REMINDER_STATS        = <?= json_encode($reminderStats) ?>;
+const REMINDER_RECORD_CNTS  = <?= json_encode($reminderRecordCounts) ?>;
+const EXPORT_SUMMARY = {
+    generatedAt: <?= json_encode(date('F j, Y g:i A')) ?>,
+    preparedBy: <?= json_encode($adminName) ?>,
+    rangeMonths: <?= (int)$rangeMonths ?>,
+    totalRevenue: <?= (float)$totalRevenue ?>,
+    totalOutstanding: <?= (float)$totalOutstanding ?>,
+    collPct: <?= (int)$collPct ?>,
+    avgPaymentValue: <?= (float)$avgPaymentValue ?>,
+    totalConfirmedPayments: <?= (int)$totalConfirmedPayments ?>,
+    totalRecords: <?= (int)$totalRecords ?>,
+    totalArchived: <?= (int)$totalArchived ?>,
+    newRecordsThisMonth: <?= (int)$newRecordsThisMonth ?>,
+    revenueGrowth: <?= (float)$revenueGrowth ?>,
+    yoyGrowth: <?= (float)$yoyGrowth ?>,
+    currentYearTotal: <?= (float)$currentYearTotal ?>,
+    prevYearTotal: <?= (float)$prevYearTotal ?>,
+    bestYear: <?= json_encode((string)$bestYear) ?>,
+    bestYearTotal: <?= (float)$bestYearTotal ?>,
+    bestMonthLabel: <?= json_encode($bestMonthLabel) ?>,
+    bestMonthTotal: <?= (float)$bestMonthTotal ?>,
+    totalFlaggedAllTime: <?= (int)$totalFlaggedAllTime ?>,
+    flaggedThisWindow: <?= (int)$flaggedThisWindow ?>,
+    avgFlaggedPerMonth: <?= json_encode($avgFlaggedPerMonth) ?>,
+    delinqTrendDirection: <?= json_encode($delinqTrendDirection) ?>
+};
+
+Chart.defaults.font.family = "'Sora', sans-serif";
 Chart.defaults.font.size   = 11;
 Chart.defaults.color       = '#64748b';
+const gridColor = 'rgba(226,232,240,.7)';
 
-const CHARTS = {};
+// Registry of chart instances, kept so the PDF exporter can grab chart
+// snapshots via chart.toBase64Image() without re-querying the DOM.
+const chartRegistry = {};
 
-function makeChart(id, config) {
-    if (CHARTS[id]) { CHARTS[id].destroy(); delete CHARTS[id]; }
-    const ctx = document.getElementById(id);
-    if (!ctx) return null;
-    CHARTS[id] = new Chart(ctx, config);
-    return CHARTS[id];
-}
-
-function lineChart(id, labels, data, label, color, colorA, isMoney=false) {
-    return makeChart(id, {
-        type: 'line',
-        data: { labels, datasets: [{ label, data, borderColor:color, backgroundColor:colorA, fill:true, tension:0.4, pointBackgroundColor:color, pointRadius:4, pointHoverRadius:6 }] },
-        options: {
-            responsive:true, maintainAspectRatio:false,
-            plugins:{ legend:{display:false} },
-            scales:{
-                y:{ beginAtZero:true, grid:{color:'rgba(0,0,0,.04)'}, ticks:{callback:v=>isMoney?'₱'+(v>=1000?(v/1000).toFixed(0)+'k':v):v} },
-                x:{ grid:{display:false} }
-            }
-        }
-    });
-}
-
-function barChart(id, labels, datasets, isMoney=false, stacked=false) {
-    return makeChart(id, {
-        type:'bar',
-        data:{labels, datasets},
-        options:{
-            responsive:true, maintainAspectRatio:false,
-            plugins:{legend:{position:'top',labels:{boxWidth:12,padding:10}}},
-            scales:{
-                x:{stacked, grid:{display:false}},
-                y:{stacked, beginAtZero:true, grid:{color:'rgba(0,0,0,.04)'}, ticks:{callback:v=>isMoney?'₱'+(v>=1000?(v/1000).toFixed(0)+'k':v):v}}
-            }
-        }
-    });
-}
-
-function donutChart(id, labels, data, colors, cutout='60%') {
-    if (data.every(v=>v===0)) {
-        const ctx=document.getElementById(id);
-        if(ctx){ ctx.style.display='none'; ctx.insertAdjacentHTML('afterend','<div class="chart-empty"><i class="fas fa-circle-notch"></i><p>No data yet.</p></div>'); }
-        return null;
+// 0. Total Collection — Per Month
+const monthlyMaxVal = Math.max(...CHART_REVENUE, 1);
+chartRegistry.totalCollectionChart = new Chart(document.getElementById('totalCollectionChart'), {
+    type: 'bar',
+    data: {
+        labels: CHART_MONTHS,
+        datasets: [{
+            label: 'Total Collection (₱)', data: CHART_REVENUE,
+            backgroundColor: CHART_REVENUE.map((v,i) =>
+                v === monthlyMaxVal && monthlyMaxVal > 0 ? 'rgba(16,185,129,.85)' :
+                i === CHART_REVENUE.length-1 ? 'rgba(99,102,241,.85)' : 'rgba(255,255,255,.18)'),
+            borderColor: CHART_REVENUE.map((v,i) =>
+                v === monthlyMaxVal && monthlyMaxVal > 0 ? '#10b981' :
+                i === CHART_REVENUE.length-1 ? '#6366f1' : 'rgba(255,255,255,.4)'),
+            borderWidth: 2, borderRadius: 8, borderSkipped: false,
+        }]
+    },
+    options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: {
+            legend: { display: false },
+            tooltip: { backgroundColor:'rgba(13,27,42,.92)', titleColor:'#e2e8f0', bodyColor:'#94a3b8', cornerRadius:10, padding:12,
+                callbacks: { label: ctx => '  ₱' + ctx.parsed.y.toLocaleString('en-PH',{minimumFractionDigits:0}) } }
+        },
+        scales: {
+            x: { grid:{display:false}, ticks:{color:'rgba(255,255,255,.55)',font:{size:11,weight:'700'},maxRotation:CHART_MONTHS.length>12?45:0}, border:{color:'transparent'} },
+            y: { grid:{color:'rgba(255,255,255,.07)'}, ticks:{color:'rgba(255,255,255,.4)',font:{size:10},
+                callback: v => '₱'+(v>=1000000?(v/1000000).toFixed(1)+'M':v>=1000?(v/1000).toFixed(0)+'K':v)}, border:{color:'transparent'} }
+        },
+        animation: { duration:900, easing:'easeOutQuart' }
     }
-    return makeChart(id, {
-        type:'doughnut',
-        data:{labels, datasets:[{data, backgroundColor:colors, borderWidth:2, borderColor:'#fff'}]},
-        options:{responsive:true, maintainAspectRatio:false, cutout, plugins:{legend:{position:'bottom',labels:{font:{size:11},padding:10,boxWidth:12}}}}
-    });
-}
+});
 
-// ── Render all charts ─────────────────────────────────────────────────────────
-
-// OVERVIEW
-lineChart('burialTrendChart',   MONTH_LABELS, <?php echo json_encode($monthlyBurials); ?>, 'Burials',     PAL.blue,  PAL.blueA);
-lineChart('revenueTrendChart',  MONTH_LABELS, <?php echo json_encode($monthlyRevenue); ?>, 'Revenue (₱)', PAL.green, PAL.greenA, true);
-donutChart('paymentStatusChart',['Confirmed','Partial','Unpaid'],[<?php echo $piePaid; ?>,<?php echo $piePartial; ?>,<?php echo $pieUnpaid; ?>],[PAL.green,PAL.yellow,PAL.red]);
-(function(){const tl=<?php echo json_encode($typeLabels); ?>,ta=<?php echo json_encode($typeAmounts); ?>;if(tl.length)barChart('revenueTypeChart',tl,[{label:'Amount (₱)',data:ta,backgroundColor:PAL.multi,borderRadius:6}],true);})();
-(function(){const sL=<?php echo json_encode($sectionLabels); ?>,sU=<?php echo json_encode($sectionUsed); ?>,sA=<?php echo json_encode($sectionAvail); ?>;if(sL.length)barChart('occupancyChart',sL,[{label:'Occupied',data:sU,backgroundColor:PAL.red,borderRadius:0},{label:'Available',data:sA,backgroundColor:PAL.green,borderRadius:6}],false,true);})();
-
-// BURIAL
-(function(){
-    barChart('burialMonthlyChart', MONTH_LABELS, [{label:'Burials',data:<?php echo json_encode($monthlyBurials); ?>,backgroundColor:'rgba(26,86,219,.65)',borderColor:PAL.blue,borderWidth:1,borderRadius:6}]);
-    const btL=<?php echo json_encode(array_column($burialByType,'label')); ?>,btC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$burialByType)); ?>;
-    if(btL.length)donutChart('burialTypeChart',btL,btC,PAL.multi);
-    const byYrs=<?php echo json_encode(array_column($burialYearly,'yr')); ?>,byCnt=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$burialYearly)); ?>;
-    if(byYrs.length)lineChart('burialYearlyChart',byYrs,byCnt,'Burials',PAL.purple,PAL.purpleA);
-    const blkL=<?php echo json_encode(array_column($burialBySection,'blk')); ?>,blkC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$burialBySection)); ?>;
-    if(blkL.length)barChart('burialBlockChart',blkL,[{label:'Burials',data:blkC,backgroundColor:PAL.multi,borderRadius:6}]);
-    // Records vs Burials
-    makeChart('burialVsRecordsChart',{
-        type:'bar',
-        data:{labels:MONTH_LABELS,datasets:[
-            {label:'New Records',data:<?php echo json_encode($monthlyRecords); ?>,backgroundColor:PAL.indigo,borderRadius:6,yAxisID:'y'},
-            {label:'Burials',data:<?php echo json_encode($monthlyBurials); ?>,type:'line',borderColor:PAL.red,backgroundColor:PAL.redA,fill:true,tension:0.4,pointRadius:4,yAxisID:'y'}
-        ]},
-        options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'top',labels:{boxWidth:12}}},scales:{x:{grid:{display:false}},y:{beginAtZero:true,grid:{color:'rgba(0,0,0,.04)'}}}}
-    });
-})();
-
-// REVENUE
-(function(){
-    lineChart('revMonthlyChart',MONTH_LABELS,<?php echo json_encode($monthlyRevenue); ?>,'Revenue (₱)',PAL.green,PAL.greenA,true);
-    donutChart('revQuarterlyChart',['Q1 Jan–Mar','Q2 Apr–Jun','Q3 Jul–Sep','Q4 Oct–Dec'],<?php echo json_encode($quarterlyRevenue); ?>,[PAL.blue,PAL.green,PAL.yellow,PAL.purple]);
-    const yoyYrs=<?php echo json_encode(array_column($revenueGrowth,'yr')); ?>,yoyAmt=<?php echo json_encode(array_map(fn($r)=>floatval($r['t']),$revenueGrowth)); ?>;
-    if(yoyYrs.length)barChart('revYoyChart',yoyYrs,[{label:'Revenue (₱)',data:yoyAmt,backgroundColor:PAL.multi,borderRadius:8}],true);
-    const tl=<?php echo json_encode($typeLabels); ?>,ta=<?php echo json_encode($typeAmounts); ?>;
-    if(tl.length)barChart('revTypeChart',tl,[{label:'Amount (₱)',data:ta,backgroundColor:PAL.multi,borderRadius:6}],true);
-})();
-
-// PAYMENT
-(function(){
-    donutChart('pmtStatusChart',['Confirmed','Partial','Unpaid'],[<?php echo $piePaid; ?>,<?php echo $piePartial; ?>,<?php echo $pieUnpaid; ?>],[PAL.green,PAL.yellow,PAL.red]);
-    barChart('pmtDowChart',['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],[{label:'Payments',data:<?php echo json_encode(array_values($paymentByDay)); ?>,backgroundColor:PAL.multi,borderRadius:6}]);
-    const ptD=<?php echo json_encode(array_column($paymentTrend,'d')); ?>,ptT=<?php echo json_encode(array_map(fn($r)=>floatval($r['t']),$paymentTrend)); ?>;
-    if(ptD.length)lineChart('pmtDailyChart',ptD.map(d=>{const dt=new Date(d);return(dt.getMonth()+1)+'/'+dt.getDate();}),ptT,'Revenue (₱)',PAL.teal,PAL.tealA,true);
-})();
-
-// DUE & OVERDUE
-(function(){
-    barChart('overdueMonthChart',MONTH_LABELS,[{label:'Overdue Records',data:<?php echo json_encode(array_values($overdueByMonth)); ?>,backgroundColor:PAL.redA,borderColor:PAL.red,borderWidth:1.5,borderRadius:6}]);
-    // Due vs Overdue vs Confirmed stacked comparison
-    makeChart('dueVsOverdueChart',{
-        type:'bar',
-        data:{labels:MONTH_LABELS,datasets:[
-            {label:'Overdue',data:<?php echo json_encode(array_values($overdueByMonth)); ?>,backgroundColor:PAL.red,borderRadius:6},
-            {label:'Confirmed',data:<?php echo json_encode($monthlyBurials); ?>,backgroundColor:PAL.green,borderRadius:6},
-        ]},
-        options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'top',labels:{boxWidth:12}}},scales:{x:{grid:{display:false}},y:{beginAtZero:true,grid:{color:'rgba(0,0,0,.04)'}}}}
-    });
-})();
-
-// SPACE
-(function(){
-    const sL=<?php echo json_encode($sectionLabels); ?>,sU=<?php echo json_encode($sectionUsed); ?>,sA=<?php echo json_encode($sectionAvail); ?>;
-    if(sL.length){
-        barChart('spaceBarChart',sL,[{label:'Occupied',data:sU,backgroundColor:PAL.red,borderRadius:0},{label:'Available',data:sA,backgroundColor:PAL.green,borderRadius:6}],false,true);
-        donutChart('spaceDonutChart',['Occupied','Available'],[<?php echo $usedSlots; ?>,<?php echo $availableSlots; ?>],[PAL.red,PAL.green]);
+// 0b. Total Collection — Per Year (banner)
+const yearlyMaxVal = Math.max(...CHART_YEARLY_REVENUE, 1);
+chartRegistry.totalCollectionYearChart = new Chart(document.getElementById('totalCollectionYearChart'), {
+    type: 'bar',
+    data: {
+        labels: CHART_YEARS,
+        datasets: [{
+            label: 'Total Collection (₱)', data: CHART_YEARLY_REVENUE,
+            backgroundColor: CHART_YEARLY_REVENUE.map((v,i) =>
+                v === yearlyMaxVal && yearlyMaxVal > 0 ? 'rgba(16,185,129,.85)' :
+                i === CHART_YEARLY_REVENUE.length-1 ? 'rgba(99,102,241,.85)' : 'rgba(255,255,255,.18)'),
+            borderColor: CHART_YEARLY_REVENUE.map((v,i) =>
+                v === yearlyMaxVal && yearlyMaxVal > 0 ? '#10b981' :
+                i === CHART_YEARLY_REVENUE.length-1 ? '#6366f1' : 'rgba(255,255,255,.4)'),
+            borderWidth: 2, borderRadius: 8, borderSkipped: false,
+        }]
+    },
+    options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: {
+            legend: { display: false },
+            tooltip: { backgroundColor:'rgba(13,27,42,.92)', titleColor:'#e2e8f0', bodyColor:'#94a3b8', cornerRadius:10, padding:12,
+                callbacks: { label: ctx => '  ₱' + ctx.parsed.y.toLocaleString('en-PH',{minimumFractionDigits:0}) } }
+        },
+        scales: {
+            x: { grid:{display:false}, ticks:{color:'rgba(255,255,255,.55)',font:{size:11,weight:'700'}}, border:{color:'transparent'} },
+            y: { grid:{color:'rgba(255,255,255,.07)'}, ticks:{color:'rgba(255,255,255,.4)',font:{size:10},
+                callback: v => '₱'+(v>=1000000?(v/1000000).toFixed(1)+'M':v>=1000?(v/1000).toFixed(0)+'K':v)}, border:{color:'transparent'} }
+        },
+        animation: { duration:900, easing:'easeOutQuart' }
     }
-})();
+});
 
-// STAFF
-(function(){
-    const sN=<?php echo json_encode(array_map(fn($s)=>$s['name']??$s['email'],$staffPerf)); ?>,sR=<?php echo json_encode(array_map(fn($s)=>(int)$s['records_added'],$staffPerf)); ?>,sRev=<?php echo json_encode(array_map(fn($s)=>floatval($s['total_collected']),$staffPerf)); ?>;
-    if(!document.getElementById('staffChart')||!sN.length)return;
-    makeChart('staffChart',{
-        type:'bar',
-        data:{labels:sN,datasets:[
-            {label:'Records Added',data:sR,backgroundColor:PAL.blue,borderRadius:4,yAxisID:'y1'},
-            {label:'Revenue Collected',data:sRev,backgroundColor:PAL.green,borderRadius:4,yAxisID:'y2',type:'line',borderColor:PAL.green,fill:false,tension:0.3,pointRadius:5},
-        ]},
-        options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'top',labels:{boxWidth:12}}},scales:{x:{grid:{display:false}},y1:{beginAtZero:true,position:'left',ticks:{precision:0},grid:{color:'rgba(0,0,0,.04)'},title:{display:true,text:'Records'}},y2:{beginAtZero:true,position:'right',grid:{drawOnChartArea:false},ticks:{callback:v=>'₱'+(v>=1000?(v/1000).toFixed(0)+'k':v)},title:{display:true,text:'Revenue'}}}}
-    });
-})();
+// 1b. Yearly Revenue (small card, Row 1) — was previously missing its Chart.js init
+chartRegistry.yearlyRevenueChart = new Chart(document.getElementById('yearlyRevenueChart'), {
+    type: 'bar',
+    data: { labels: CHART_YEARS, datasets: [{
+        label: 'Collection (₱)', data: CHART_YEARLY_REVENUE,
+        backgroundColor: CHART_YEARLY_REVENUE.map((_,i)=>i===CHART_YEARLY_REVENUE.length-1?'#2563eb':'rgba(37,99,235,.35)'),
+        borderColor: CHART_YEARLY_REVENUE.map((_,i)=>i===CHART_YEARLY_REVENUE.length-1?'#1d4ed8':'rgba(37,99,235,.6)'),
+        borderWidth: 1.5, borderRadius: 6, borderSkipped: false,
+    }]},
+    options: { responsive:true, maintainAspectRatio:false,
+        plugins:{ legend:{display:false}, tooltip:{callbacks:{label:ctx=>' ₱'+ctx.parsed.y.toLocaleString('en-PH',{minimumFractionDigits:0})}}},
+        scales:{ x:{grid:{display:false},ticks:{font:{size:9}}}, y:{grid:{color:gridColor},ticks:{callback:v=>'₱'+(v>=1000?(v/1000).toFixed(0)+'K':v)}} } }
+});
 
-// DEMOGRAPHIC
-(function(){
-    const gL=<?php echo json_encode(array_column($byGender,'g')); ?>,gC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$byGender)); ?>;
-    if(gL.length)donutChart('genderChart',gL,gC,[PAL.blue,PAL.pink,PAL.teal,'#9ca3af']);
-    const blkL=<?php echo json_encode(array_column($burialBySection,'blk')); ?>,blkC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$burialBySection)); ?>;
-    if(blkL.length)barChart('demoBlockChart',blkL,[{label:'Burials',data:blkC,backgroundColor:PAL.multi,borderRadius:6}]);
-    const btL=<?php echo json_encode(array_column($burialByType,'label')); ?>,btC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$burialByType)); ?>;
-    if(btL.length)donutChart('demoTypeChart',btL,btC,PAL.multi);
-})();
+// 2. Status Donut
+chartRegistry.statusDonutChart = new Chart(document.getElementById('statusDonutChart'), {
+    type: 'doughnut',
+    data: { labels:['🟢 Active','🟡 Notification','🟠 Warning','🔴 Overdue','🟣 Ready to Flag'],
+        datasets:[{data:[MON_ACTIVE,MON_NOTIF,MON_WARN,MON_OVERDUE,MON_DELINQ],
+            backgroundColor:['#10b981','#eab308','#f97316','#dc2626','#7c3aed'],borderColor:'#fff',borderWidth:2}]},
+    options: { responsive:true, maintainAspectRatio:false, cutout:'68%',
+        plugins:{ legend:{display:false}, tooltip:{callbacks:{label:ctx=>' '+ctx.label+': '+ctx.parsed}} } }
+});
 
-// NOTIFICATIONS
-(function(){
-    barChart('notifMonthChart',MONTH_LABELS,[{label:'Reminders Sent',data:<?php echo json_encode(array_values($notifByMonth)); ?>,backgroundColor:'rgba(26,86,219,.65)',borderColor:PAL.blue,borderWidth:1,borderRadius:6}]);
-    donutChart('notifStatusChart',['Read','Unread'],[<?php echo $readNotifs; ?>,<?php echo $unreadNotifs; ?>],[PAL.green,PAL.red]);
-    const ntL=<?php echo json_encode(array_column($notifByType,'type')); ?>,ntC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$notifByType)); ?>;
-    if(ntL.length)donutChart('notifTypeChart',ntL,ntC,PAL.multi);
-})();
+// 3. Records Trend
+chartRegistry.recordsTrendChart = new Chart(document.getElementById('recordsTrendChart'), {
+    type: 'line',
+    data: { labels:CHART_MONTHS, datasets:[{
+        label:'Records Added', data:CHART_RECORDS, fill:true,
+        backgroundColor:'rgba(5,150,105,.1)', borderColor:'#059669', borderWidth:2,
+        pointBackgroundColor:'#059669', pointRadius:3, tension:.35,
+    }]},
+    options: { responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false}},
+        scales:{ x:{grid:{display:false},ticks:{maxRotation:45,font:{size:9}}}, y:{grid:{color:gridColor},ticks:{precision:0}} } }
+});
 
-// TRENDS
-(function(){
-    lineChart('trendBurialMonthly',MONTH_LABELS,<?php echo json_encode($monthlyBurials); ?>,'Burials',PAL.blue,PAL.blueA);
-    const tbYrs=<?php echo json_encode(array_column($trendBurials,'yr')); ?>,tbC=<?php echo json_encode(array_map(fn($r)=>(int)$r['c'],$trendBurials)); ?>;
-    if(tbYrs.length)barChart('trendBurialYearly',tbYrs,[{label:'Total Burials',data:tbC,backgroundColor:PAL.multi,borderRadius:8}]);
-    const trYrs=<?php echo json_encode(array_column($trendRevenue,'yr')); ?>,trA=<?php echo json_encode(array_map(fn($r)=>floatval($r['t']),$trendRevenue)); ?>;
-    if(trYrs.length)lineChart('trendRevenueYearly',trYrs,trA,'Revenue (₱)',PAL.green,PAL.greenA,true);
-    // Dual-axis
-    makeChart('trendDualAxis',{
-        type:'bar',
-        data:{labels:MONTH_LABELS,datasets:[
-            {label:'Revenue (₱)',data:<?php echo json_encode($monthlyRevenue); ?>,backgroundColor:PAL.greenA,borderColor:PAL.green,borderWidth:1.5,borderRadius:6,yAxisID:'yRev'},
-            {label:'Burials',data:<?php echo json_encode($monthlyBurials); ?>,type:'line',borderColor:PAL.blue,backgroundColor:'transparent',tension:0.4,pointRadius:5,pointBackgroundColor:PAL.blue,yAxisID:'yBur'},
-        ]},
-        options:{
-            responsive:true,maintainAspectRatio:false,
-            plugins:{legend:{position:'top',labels:{boxWidth:12}}},
-            scales:{
-                x:{grid:{display:false}},
-                yRev:{beginAtZero:true,position:'left',ticks:{callback:v=>'₱'+(v>=1000?(v/1000).toFixed(0)+'k':v)},grid:{color:'rgba(0,0,0,.04)'},title:{display:true,text:'Revenue'}},
-                yBur:{beginAtZero:true,position:'right',grid:{drawOnChartArea:false},title:{display:true,text:'Burials'}},
-            }
+// 4. Revenue by Type Donut
+const typeColors = {'New Niche':'#2563eb','Maintenance Fee':'#d97706','Exhume':'#7c3aed'};
+chartRegistry.revenueTypeChart = new Chart(document.getElementById('revenueTypeChart'), {
+    type: 'doughnut',
+    data: { labels:REV_TYPES, datasets:[{data:REV_TOTALS,
+        backgroundColor:REV_TYPES.map(t=>typeColors[t]||'#94a3b8'),borderColor:'#fff',borderWidth:2}]},
+    options: { responsive:true, maintainAspectRatio:false, cutout:'55%',
+        plugins:{ legend:{display:false}, tooltip:{callbacks:{label:ctx=>' ₱'+ctx.parsed.toLocaleString('en-PH',{minimumFractionDigits:0})}} } }
+});
+
+// 5. Grave Type Bar
+chartRegistry.graveTypeChart = new Chart(document.getElementById('graveTypeChart'), {
+    type: 'bar',
+    data: { labels:GRAVE_LABELS, datasets:[{
+        label:'Records', data:GRAVE_COUNTS,
+        backgroundColor:['rgba(13,148,136,.4)','rgba(37,99,235,.4)','rgba(124,58,237,.4)'],
+        borderColor:['#0d9488','#2563eb','#7c3aed'], borderWidth:2, borderRadius:6,
+    }]},
+    options: { responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false}},
+        scales:{ x:{grid:{display:false}}, y:{grid:{color:gridColor},ticks:{precision:0}} } }
+});
+
+// 6. Collection Donut
+chartRegistry.collectionChart = new Chart(document.getElementById('collectionChart'), {
+    type: 'doughnut',
+    data: { labels:['🏛 Niche Paid','🏛 Niche Balance','🔧 Maint Paid','🔧 Maint Balance'],
+        datasets:[{data:[COLL_NICHE_PAID,COLL_NICHE_BAL,COLL_MAINT_PAID,COLL_MAINT_BAL],
+            backgroundColor:['#2563eb','rgba(37,99,235,.2)','#d97706','rgba(217,119,6,.2)'],
+            borderColor:'#fff', borderWidth:2}]},
+    options: { responsive:true, maintainAspectRatio:false, cutout:'55%',
+        plugins:{ legend:{position:'bottom',labels:{boxWidth:10,font:{size:10}}},
+            tooltip:{callbacks:{label:ctx=>' ₱'+ctx.parsed.toLocaleString('en-PH',{minimumFractionDigits:0})}} } }
+});
+
+// 7. Payment Type Trend
+chartRegistry.paymentTypeTrendChart = new Chart(document.getElementById('paymentTypeTrendChart'), {
+    type: 'line',
+    data: { labels:CHART_MONTHS, datasets:[
+        {label:'🏛 New Niche',   data:PT_NICHE,  borderColor:'#2563eb',backgroundColor:'rgba(37,99,235,.08)',  borderWidth:2,tension:.3,fill:true,pointRadius:3,pointBackgroundColor:'#2563eb'},
+        {label:'🔧 Maintenance', data:PT_MAINT,  borderColor:'#d97706',backgroundColor:'rgba(217,119,6,.06)', borderWidth:2,tension:.3,fill:true,pointRadius:3,pointBackgroundColor:'#d97706'},
+        {label:'⚰ Exhume',       data:PT_EXHUME, borderColor:'#7c3aed',backgroundColor:'rgba(124,58,237,.05)',borderWidth:2,tension:.3,fill:true,pointRadius:3,pointBackgroundColor:'#7c3aed'},
+    ]},
+    options: { responsive:true, maintainAspectRatio:false,
+        plugins:{ legend:{position:'top',labels:{boxWidth:12,font:{size:10}}},
+            tooltip:{callbacks:{label:ctx=>' '+ctx.dataset.label+': ₱'+ctx.parsed.y.toLocaleString('en-PH',{minimumFractionDigits:0})}} },
+        scales:{ x:{grid:{display:false},ticks:{maxRotation:45,font:{size:9}}},
+            y:{grid:{color:gridColor},ticks:{callback:v=>'₱'+(v>=1000?(v/1000).toFixed(0)+'K':v)}} } }
+});
+
+// 8. Delinquency Trend (new flags per month + cumulative line)
+chartRegistry.delinquencyTrendChart = new Chart(document.getElementById('delinquencyTrendChart'), {
+    data: {
+        labels: CHART_MONTHS,
+        datasets: [
+            {
+                type: 'bar', label: 'New Flags', data: DELINQ_NEW,
+                backgroundColor: DELINQ_NEW.map((_,i)=>i===DELINQ_NEW.length-1?'#7c3aed':'rgba(124,58,237,.35)'),
+                borderColor: '#6d28d9', borderWidth: 1, borderRadius: 5, borderSkipped: false,
+                order: 2, yAxisID: 'y',
+            },
+            {
+                type: 'line', label: 'Cumulative Flagged', data: DELINQ_CUMULATIVE,
+                borderColor: '#0d1b2a', backgroundColor: 'rgba(13,27,42,.06)', borderWidth: 2,
+                tension: .3, pointRadius: 2.5, pointBackgroundColor: '#0d1b2a', fill: true,
+                order: 1, yAxisID: 'y1',
+            },
+        ]
+    },
+    options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: {
+            legend: { position:'top', labels:{ boxWidth:12, font:{size:10} } },
+            tooltip: { callbacks: { label: ctx => ' ' + ctx.dataset.label + ': ' + ctx.parsed.y } }
+        },
+        scales: {
+            x: { grid:{display:false}, ticks:{maxRotation:45,font:{size:9}} },
+            y:  { position:'left',  grid:{color:gridColor}, ticks:{precision:0}, title:{display:true,text:'New / Month',font:{size:9}} },
+            y1: { position:'right', grid:{display:false},   ticks:{precision:0}, title:{display:true,text:'Cumulative',font:{size:9}} },
         }
-    });
-})();
+    }
+});
 
-// ── AJAX Live Refresh ─────────────────────────────────────────────────────────
-function nowStr() { return new Date().toLocaleTimeString('en-PH',{hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
-function setEl(id,v){ const e=document.getElementById(id); if(e) e.textContent=v; }
+// 9. Compliance Funnel (horizontal bar — Active → Notification → Warning → Overdue → Ready to Flag)
+chartRegistry.complianceFunnelChart = new Chart(document.getElementById('complianceFunnelChart'), {
+    type: 'bar',
+    data: {
+        labels: ['🟢 Active', '🟡 Notification', '🟠 Warning', '🔴 Overdue', '🟣 Ready to Flag'],
+        datasets: [{
+            data: [MON_ACTIVE, MON_NOTIF, MON_WARN, MON_OVERDUE, MON_DELINQ],
+            backgroundColor: ['#10b981', '#eab308', '#f97316', '#dc2626', '#7c3aed'],
+            borderRadius: 6, borderSkipped: false,
+        }]
+    },
+    options: {
+        indexAxis: 'y',
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { display:false }, tooltip: { callbacks:{ label: ctx => ' ' + ctx.parsed.x + ' records' } } },
+        scales: { x: { grid:{color:gridColor}, ticks:{precision:0} }, y: { grid:{display:false} } }
+    }
+});
 
-function refreshAllCharts() {
-    const btn=document.getElementById('refreshBtn');
-    if(btn){btn.disabled=true;btn.innerHTML='<i class="fas fa-sync-alt fa-spin me-1"></i>Refreshing…';}
-    fetch('?ajax=chart_data&year='+CURRENT_YEAR+'&section=<?php echo $section; ?>')
-        .then(r=>r.json())
-        .then(d=>{
-            setEl('kpiTotalBurials',Number(d.total_burials||0).toLocaleString());
-            setEl('kpiUnpaid',Number(d.unpaid_clients||0).toLocaleString());
-            setEl('kpiSlots',Number(d.available_slots||0).toLocaleString());
-            const excl=d.total_excluded||0;
-            setEl('kpiTotalExcluded','₱'+(excl>=1000000?(excl/1000000).toFixed(1)+'M':(excl>=1000?(excl/1000).toFixed(1)+'k':Math.round(excl).toLocaleString())));
-            function upd(chartId, newData, datasetIdx=0, labelsData=null) {
-                if(!CHARTS[chartId]) return;
-                if(labelsData) CHARTS[chartId].data.labels = labelsData;
-                CHARTS[chartId].data.datasets[datasetIdx].data = newData;
-                CHARTS[chartId].update('active');
-            }
-            upd('burialTrendChart',d.monthly_burials);
-            if(d.monthly_burials){const tot=(d.monthly_burials||[]).reduce((a,b)=>a+b,0);setEl('burialTrendTotal',tot+' burials');}
-            upd('revenueTrendChart',d.monthly_revenue);
-            if(d.monthly_revenue){const tot=(d.monthly_revenue||[]).reduce((a,b)=>a+b,0);setEl('revenueTrendTotal','₱'+tot.toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2}));}
-            ['paymentStatusChart','pmtStatusChart'].forEach(id=>{if(CHARTS[id]){CHARTS[id].data.datasets[0].data=[d.pie_paid||0,d.pie_partial||0,d.pie_unpaid||0];CHARTS[id].update('active');}});
-            if(d.type_labels&&d.type_labels.length){upd('revenueTypeChart',d.type_amounts,0,d.type_labels);upd('revTypeChart',d.type_amounts,0,d.type_labels);}
-            if(d.section_labels&&d.section_labels.length){
-                ['occupancyChart','spaceBarChart'].forEach(id=>{if(CHARTS[id]){CHARTS[id].data.labels=d.section_labels;CHARTS[id].data.datasets[0].data=d.section_used;CHARTS[id].data.datasets[1].data=d.section_avail;CHARTS[id].update('active');}});
-                if(CHARTS['spaceDonutChart']){CHARTS['spaceDonutChart'].data.datasets[0].data=[d.used_slots||0,d.available_slots||0];CHARTS['spaceDonutChart'].update('active');}
-            }
-            upd('burialMonthlyChart',d.monthly_burials);
-            if(d.burial_type_labels)upd('burialTypeChart',d.burial_type_counts,0,d.burial_type_labels);
-            if(d.burial_block_labels){upd('burialBlockChart',d.burial_block_counts,0,d.burial_block_labels);upd('demoBlockChart',d.burial_block_counts,0,d.burial_block_labels);}
-            upd('revMonthlyChart',d.monthly_revenue);
-            if(CHARTS['revQuarterlyChart']){CHARTS['revQuarterlyChart'].data.datasets[0].data=d.quarterly_revenue;CHARTS['revQuarterlyChart'].update('active');}
-            if(d.yoy_labels)upd('revYoyChart',d.yoy_amounts,0,d.yoy_labels);
-            if(d.payment_by_day)upd('pmtDowChart',d.payment_by_day);
-            if(d.payment_trend_dates&&d.payment_trend_dates.length)upd('pmtDailyChart',d.payment_trend_totals,0,d.payment_trend_dates);
-            if(d.staff_names&&d.staff_names.length&&CHARTS['staffChart']){
-                CHARTS['staffChart'].data.labels=d.staff_names;
-                CHARTS['staffChart'].data.datasets[0].data=d.staff_records;
-                CHARTS['staffChart'].data.datasets[1].data=d.staff_revenue;
-                CHARTS['staffChart'].update('active');
-            }
-            if(d.gender_labels&&d.gender_labels.length)upd('genderChart',d.gender_counts,0,d.gender_labels);
-            upd('trendBurialMonthly',d.monthly_burials);
-            if(d.burial_yearly_labels)upd('trendBurialYearly',d.burial_yearly_counts,0,d.burial_yearly_labels);
-            if(d.yoy_labels)upd('trendRevenueYearly',d.yoy_amounts,0,d.yoy_labels);
-            setEl('globalLastUpdated','Updated: '+nowStr());
-            if(btn){btn.disabled=false;btn.innerHTML='<i class="fas fa-sync-alt me-1"></i>Refresh';}
-        })
-        .catch(err=>{
-            console.error('Chart refresh error:',err);
-            if(btn){btn.disabled=false;btn.innerHTML='<i class="fas fa-sync-alt me-1"></i>Refresh';}
-        });
+// ═══════════════════════════════════════════════════════════════════
+// EXPORT — dropdown toggle, PDF (jsPDF + autoTable + chart snapshots),
+// and CSV (multi-section raw data) generation
+// ═══════════════════════════════════════════════════════════════════
+function toggleExportMenu(e) {
+    e.stopPropagation();
+    document.getElementById('exportMenu').classList.toggle('open');
+}
+document.addEventListener('click', function (e) {
+    const menu = document.getElementById('exportMenu');
+    const btn  = document.getElementById('exportToggleBtn');
+    if (menu && menu.classList.contains('open') && !menu.contains(e.target) && e.target !== btn && !btn.contains(e.target)) {
+        menu.classList.remove('open');
+    }
+});
+
+function showExportToast(text) {
+    const toast = document.getElementById('exportToast');
+    document.getElementById('exportToastText').textContent = text;
+    toast.classList.add('show');
+    clearTimeout(window.__exportToastTimer);
+    window.__exportToastTimer = setTimeout(() => toast.classList.remove('show'), 3200);
 }
 
-setInterval(refreshAllCharts, 60000);
-document.getElementById('globalLastUpdated')&&(document.getElementById('globalLastUpdated').textContent='Loaded: '+nowStr());
+function peso(n) {
+    return '₱' + Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+}
+
+function closeExportMenu() {
+    document.getElementById('exportMenu').classList.remove('open');
+}
+
+function downloadBlob(content, filename, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+}
+
+// ── CSV EXPORT ──────────────────────────────────────────────────────
+function exportAnalyticsCSV() {
+    closeExportMenu();
+    const rows = [];
+    const esc = v => {
+        v = (v === null || v === undefined) ? '' : String(v);
+        return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    };
+    const addRow = arr => rows.push(arr.map(esc).join(','));
+    const blank  = () => rows.push('');
+    const section = title => { blank(); addRow([title]); };
+
+    addRow(['Cemetery Management System — Analytics Export']);
+    addRow(['Generated', EXPORT_SUMMARY.generatedAt]);
+    addRow(['Prepared By', EXPORT_SUMMARY.preparedBy]);
+    addRow(['Reporting Window', 'Last ' + EXPORT_SUMMARY.rangeMonths + ' months']);
+
+    section('SUMMARY KPIs');
+    addRow(['Metric', 'Value']);
+    addRow(['Total Revenue', EXPORT_SUMMARY.totalRevenue]);
+    addRow(['Outstanding Balance', EXPORT_SUMMARY.totalOutstanding]);
+    addRow(['Collection %', EXPORT_SUMMARY.collPct]);
+    addRow(['Average Payment Value', EXPORT_SUMMARY.avgPaymentValue]);
+    addRow(['Total Confirmed Payments', EXPORT_SUMMARY.totalConfirmedPayments]);
+    addRow(['Total Records', EXPORT_SUMMARY.totalRecords]);
+    addRow(['Archived Records', EXPORT_SUMMARY.totalArchived]);
+    addRow(['New Records This Month', EXPORT_SUMMARY.newRecordsThisMonth]);
+    addRow(['Revenue Growth (MoM %)', EXPORT_SUMMARY.revenueGrowth]);
+    addRow(['Revenue Growth (YoY %)', EXPORT_SUMMARY.yoyGrowth]);
+    addRow(['Best Month', EXPORT_SUMMARY.bestMonthLabel + ' — ' + peso(EXPORT_SUMMARY.bestMonthTotal)]);
+    addRow(['Best Year', EXPORT_SUMMARY.bestYear + ' — ' + peso(EXPORT_SUMMARY.bestYearTotal)]);
+
+    section('MONITORING / COMPLIANCE SNAPSHOT');
+    addRow(['Status', 'Record Count']);
+    addRow(['Active', MON_ACTIVE]);
+    addRow(['Notification (Yr 1)', MON_NOTIF]);
+    addRow(['Warning (Yr 2)', MON_WARN]);
+    addRow(['Overdue (Yr 3)', MON_OVERDUE]);
+    addRow(['Ready to Flag', MON_DELINQ]);
+
+    section('TOTAL COLLECTION — PER MONTH (' + EXPORT_SUMMARY.rangeMonths + ' mo)');
+    addRow(['Month', 'Revenue (PHP)']);
+    CHART_MONTHS.forEach((m, i) => addRow([m, CHART_REVENUE[i]]));
+
+    section('TOTAL COLLECTION — PER YEAR');
+    addRow(['Year', 'Revenue (PHP)']);
+    CHART_YEARS.forEach((y, i) => addRow([y, CHART_YEARLY_REVENUE[i]]));
+
+    section('REVENUE BY TYPE (ALL TIME)');
+    addRow(['Particulars', 'Total (PHP)']);
+    REV_TYPES.forEach((t, i) => addRow([t, REV_TOTALS[i]]));
+
+    section('RECORDS ADDED — PER MONTH (' + EXPORT_SUMMARY.rangeMonths + ' mo)');
+    addRow(['Month', 'Records Added']);
+    CHART_MONTHS.forEach((m, i) => addRow([m, CHART_RECORDS[i]]));
+
+    section('GRAVE TYPE BREAKDOWN');
+    addRow(['Type', 'Count']);
+    GRAVE_LABELS.forEach((g, i) => addRow([g, GRAVE_COUNTS[i]]));
+
+    section('PAYMENT TYPE TREND — PER MONTH (' + EXPORT_SUMMARY.rangeMonths + ' mo)');
+    addRow(['Month', 'New Niche', 'Maintenance Fee', 'Exhume']);
+    CHART_MONTHS.forEach((m, i) => addRow([m, PT_NICHE[i] || 0, PT_MAINT[i] || 0, PT_EXHUME[i] || 0]));
+
+    section('COLLECTION PROGRESS (ACTIVE BOOK)');
+    addRow(['Category', 'Paid (PHP)', 'Balance (PHP)']);
+    addRow(['New Niche', COLL_NICHE_PAID, COLL_NICHE_BAL]);
+    addRow(['Maintenance', COLL_MAINT_PAID, COLL_MAINT_BAL]);
+
+    section('DELINQUENCY TREND — PER MONTH (' + EXPORT_SUMMARY.rangeMonths + ' mo)');
+    addRow(['Month', 'New Flags', 'Cumulative Flagged']);
+    CHART_MONTHS.forEach((m, i) => addRow([m, DELINQ_NEW[i], DELINQ_CUMULATIVE[i]]));
+    addRow(['All-Time Flagged', EXPORT_SUMMARY.totalFlaggedAllTime]);
+    addRow(['Avg Flagged / Month', EXPORT_SUMMARY.avgFlaggedPerMonth]);
+    addRow(['Recent Trend Direction', EXPORT_SUMMARY.delinqTrendDirection]);
+
+    section('AGING — RUNWAY TO NEXT THRESHOLD');
+    addRow(['Bucket', 'Active Records']);
+    AGING_LABELS.forEach((l, i) => addRow([l, AGING_COUNTS[i]]));
+
+    section('REMINDER EFFECTIVENESS');
+    addRow(['Stage', 'Reminders Sent', 'Records Reminded']);
+    addRow(['Notification (Yr 1)', REMINDER_STATS.notification, REMINDER_RECORD_CNTS.notification]);
+    addRow(['Warning (Yr 2)', REMINDER_STATS.warning, REMINDER_RECORD_CNTS.warning]);
+    addRow(['Overdue (Yr 3)', REMINDER_STATS.overdue, REMINDER_RECORD_CNTS.overdue]);
+
+    const csvContent = '\uFEFF' + rows.join('\n'); // BOM so Excel opens ₱/UTF-8 correctly
+    const stamp = new Date().toISOString().slice(0,10);
+    downloadBlob(csvContent, `cemetery-analytics-${stamp}.csv`, 'text/csv;charset=utf-8;');
+    showExportToast('CSV exported successfully');
+}
+
+// ── PDF EXPORT ──────────────────────────────────────────────────────
+async function exportAnalyticsPDF() {
+    closeExportMenu();
+    if (!window.jspdf || !window.jspdf.jsPDF) {
+        showExportToast('PDF library failed to load — check your connection');
+        return;
+    }
+    showExportToast('Building PDF…');
+
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF({ orientation: 'p', unit: 'pt', format: 'a4' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const margin = 40;
+    let y = 0;
+
+    // Header
+    doc.setFillColor(13, 27, 42);
+    doc.rect(0, 0, pageW, 70, 'F');
+    doc.setTextColor(255,255,255);
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(16);
+    doc.text('Cemetery Management System', margin, 30);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+    doc.text('Analytics Report — Revenue & Compliance', margin, 47);
+    doc.setFontSize(9);
+    doc.text(`Generated ${EXPORT_SUMMARY.generatedAt}  ·  Prepared by ${EXPORT_SUMMARY.preparedBy}  ·  Window: last ${EXPORT_SUMMARY.rangeMonths} months`, margin, 61);
+    y = 92;
+    doc.setTextColor(30,30,30);
+
+    // Summary KPI table
+    doc.autoTable({
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Metric', 'Value']],
+        body: [
+            ['Total Revenue', peso(EXPORT_SUMMARY.totalRevenue)],
+            ['Outstanding Balance', peso(EXPORT_SUMMARY.totalOutstanding) + ` (${EXPORT_SUMMARY.collPct}% collected)`],
+            ['Average Payment Value', peso(EXPORT_SUMMARY.avgPaymentValue)],
+            ['Confirmed Payments', EXPORT_SUMMARY.totalConfirmedPayments],
+            ['Total Records', EXPORT_SUMMARY.totalRecords + ` (+${EXPORT_SUMMARY.newRecordsThisMonth} this month, ${EXPORT_SUMMARY.totalArchived} archived)`],
+            ['Revenue Growth (MoM)', EXPORT_SUMMARY.revenueGrowth + '%'],
+            ['Revenue Growth (YoY)', EXPORT_SUMMARY.yoyGrowth + '%'],
+            ['Best Month', `${EXPORT_SUMMARY.bestMonthLabel} — ${peso(EXPORT_SUMMARY.bestMonthTotal)}`],
+            ['Best Year', `${EXPORT_SUMMARY.bestYear} — ${peso(EXPORT_SUMMARY.bestYearTotal)}`],
+        ],
+        theme: 'grid', headStyles: { fillColor: [79,70,229] }, styles: { fontSize: 9, cellPadding: 5 },
+    });
+    y = doc.lastAutoTable.finalY + 16;
+
+    // Compliance snapshot table
+    doc.autoTable({
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Compliance Status', 'Records']],
+        body: [
+            ['🟢 Active', MON_ACTIVE],
+            ['🟡 Notification (Yr 1)', MON_NOTIF],
+            ['🟠 Warning (Yr 2)', MON_WARN],
+            ['🔴 Overdue (Yr 3)', MON_OVERDUE],
+            ['🟣 Ready to Flag', MON_DELINQ],
+        ],
+        theme: 'grid', headStyles: { fillColor: [124,58,237] }, styles: { fontSize: 9, cellPadding: 5 },
+    });
+    y = doc.lastAutoTable.finalY + 16;
+
+    // Chart snapshots — two per row
+    const chartsToEmbed = [
+        ['totalCollectionChart', 'Total Collection — Per Month'],
+        ['totalCollectionYearChart', 'Total Collection — Per Year'],
+        ['statusDonutChart', 'Status Breakdown'],
+        ['recordsTrendChart', 'Records Added / Month'],
+        ['revenueTypeChart', 'Revenue by Type'],
+        ['delinquencyTrendChart', 'Delinquency Trend'],
+        ['complianceFunnelChart', 'Compliance Funnel'],
+        ['paymentTypeTrendChart', 'Payment Type Trend'],
+    ];
+    const imgW = (pageW - margin * 2 - 12) / 2;
+    const imgH = imgW * 0.58;
+    let col = 0;
+    for (const [id, label] of chartsToEmbed) {
+        const chart = chartRegistry[id];
+        if (!chart) continue;
+        if (y + imgH + 24 > doc.internal.pageSize.getHeight() - margin) {
+            doc.addPage(); y = margin; col = 0;
+        }
+        const x = margin + col * (imgW + 12);
+        doc.setFontSize(9); doc.setFont('helvetica', 'bold'); doc.setTextColor(30,30,30);
+        doc.text(label, x, y + 10);
+        try {
+            const imgData = chart.toBase64Image('image/png', 1);
+            doc.addImage(imgData, 'PNG', x, y + 14, imgW, imgH);
+        } catch (err) { /* chart not ready — skip silently */ }
+        col++;
+        if (col === 2) { col = 0; y += imgH + 30; }
+    }
+    if (col === 1) y += imgH + 30;
+
+    // Aging + reminder tables on a fresh page for readability
+    doc.addPage(); y = margin;
+    doc.setFontSize(13); doc.setFont('helvetica', 'bold');
+    doc.text('Aging & Reminder Detail', margin, y); y += 14;
+
+    doc.autoTable({
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Runway to Threshold', 'Active Records']],
+        body: AGING_LABELS.map((l, i) => [l, AGING_COUNTS[i]]),
+        theme: 'grid', headStyles: { fillColor: [37,99,235] }, styles: { fontSize: 9, cellPadding: 5 },
+    });
+    y = doc.lastAutoTable.finalY + 16;
+
+    doc.autoTable({
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Reminder Stage', 'Reminders Sent', 'Records Reminded']],
+        body: [
+            ['Notification (Yr 1)', REMINDER_STATS.notification, REMINDER_RECORD_CNTS.notification],
+            ['Warning (Yr 2)', REMINDER_STATS.warning, REMINDER_RECORD_CNTS.warning],
+            ['Overdue (Yr 3)', REMINDER_STATS.overdue, REMINDER_RECORD_CNTS.overdue],
+        ],
+        theme: 'grid', headStyles: { fillColor: [217,119,6] }, styles: { fontSize: 9, cellPadding: 5 },
+    });
+    y = doc.lastAutoTable.finalY + 16;
+
+    doc.autoTable({
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Revenue by Type', 'Total (PHP)']],
+        body: REV_TYPES.map((t, i) => [t, peso(REV_TOTALS[i])]),
+        theme: 'grid', headStyles: { fillColor: [5,150,105] }, styles: { fontSize: 9, cellPadding: 5 },
+    });
+
+    // Footer page numbers
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let p = 1; p <= pageCount; p++) {
+        doc.setPage(p);
+        doc.setFontSize(8); doc.setTextColor(140,140,140);
+        doc.text(`Page ${p} of ${pageCount}`, pageW - margin, doc.internal.pageSize.getHeight() - 16, { align: 'right' });
+        doc.text('No penalty · No interest · LGU policy', margin, doc.internal.pageSize.getHeight() - 16);
+    }
+
+    const stamp = new Date().toISOString().slice(0,10);
+    doc.save(`cemetery-analytics-${stamp}.pdf`);
+    showExportToast('PDF exported successfully');
+}
 </script>
 
-<?php include __DIR__ . '/../templates/footer.php'; ?>
+<?php include_once __DIR__ . '/../templates/footer.php'; ?>

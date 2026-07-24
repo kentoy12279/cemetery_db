@@ -345,9 +345,6 @@ $pageTitle = 'Welcome';
                 <a href="auth/staff_login.php" class="btn-cta btn-cta-primary">
                     <i class="fas fa-sign-in-alt"></i> Staff Login
                 </a>
-                <a href="auth/staff_register.php" class="btn-cta btn-cta-outline">
-                    <i class="fas fa-user-plus"></i> Register as Staff
-                </a>
                 <?php endif; ?>
             </div>
 

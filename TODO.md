@@ -1,50 +1,36 @@
-# Cemetery System UI/UX Table Fix - TODO
-*Generated: <?= date('Y-m-d H:i:s') ?> | Status: 🔄 In Progress*
+# TODO — Reach 100% (a,b,c,d: Mobile, Performance, Security, Feature)
 
-## 📋 **Approved Plan Breakdown (14 Files)**
+## Phase 0 — Identify exact blockers
+- [ ] 0.1 Confirm security bypass in `index.php` (hidden admin access by GET).
+- [ ] 0.2 Confirm credential constant `ADMIN_ACCESS_KEY` usage in `config/constants.php`.
 
-### **PHASE 1: Critical Fixes (4 files) ✅ Complete First**
-- [ ] **1.1** `assets/css/dashboard.css` - Fix fixed sidebar + responsive tables
-- [ ] **1.2** `admin/staff_approval.php` - Remove fixed widths + mobile actions
-- [ ] **1.3** `admin/reports.php` - Wrap tables + mobile column priority  
-- [ ] **1.4** `assets/css/style.css` - Global table responsive base
+## Phase 1 — Security hardening (highest priority)
+- [ ] 1.1 Remove/disable hidden admin GET bypass in `index.php`.
+- [ ] 1.2 Remove/disable `ADMIN_ACCESS_KEY` constant or make it non-credential.
+- [ ] 1.3 Ensure hotkey flow requires an authenticated session only.
 
-### **PHASE 2: Medium Priority (10 files)**
-```
-- [ ] 2.1 admin/all_records.php
-- [ ] 2.2 admin/payments_history.php  
-- [ ] 2.3 admin/records.php
-- [ ] 2.4 admin/all_payments.php
-- [ ] 2.5 admin/manage_users.php
-- [ ] 2.6 admin/audit_logs.php
-- [ ] 2.7 admin/reminders.php
-- [ ] 2.8 admin/dashboard.php (tables)
-- [ ] 2.9 admin/backup.php
-- [ ] 2.10 admin/import_records.php
-```
+## Phase 2 — CSRF enforcement for all mutating endpoints
+- [ ] 2.1 Add `csrfTokenField()` to all POST forms.
+- [ ] 2.2 Add `validateCsrfToken()` at top of all POST handlers:
+  - admin: add_payment, add_records, edit_record, unlock_record, archive_record, send_reminder_email
+  - staff: add_record, add_payment, send_reminder_email, archive_record
+  - ajax: contact_support_ajax
+  - auth: *_create_account, *_register, *_verify_otp, *_login, logout
 
-### **PHASE 3: Testing & Polish**
-```
-- [ ] Mobile test (375px): No horizontal scroll
-- [ ] Tablet test (768px): Columns auto-fit  
-- [ ] Desktop test (1440px): Perfect alignment
-- [ ] Resize test: No jumps/cramps
-- [ ] Cross-browser: Chrome/Firefox/Safari
-```
+## Phase 3 — Performance upgrades
+- [ ] 3.1 Find N+1 query hot spots in `config/functions.php` (notably history calculations).
+- [ ] 3.2 Refactor heavy list endpoints to reduce per-row queries.
 
-## **Progress Tracking**
-```
-Current: Phase 1 → [0/4] Complete
-Est. Time: 2-3 hours
-Files Remaining: 14
-```
+## Phase 4 — Mobile responsiveness fixes
+- [ ] 4.1 Fix tables with hard min-width causing horizontal scroll:
+  - admin/payments_history.php
+  - admin/records.php
+  - admin/reminders.php
+  - staff/reminders.php
+- [ ] 4.2 Review shared layout CSS in `templates/header.php` for overflow constraints.
 
-**Phase 1 Progress: [2/4] Complete**
-```
-✅ 1.1 dashboard.css - Responsive sidebar transitions
-✅ 1.2 staff_approval.php - Fixed widths + mobile actions
-
-Next → 1.3 reports.php (Open tab)
-```
-
+## Phase 5 — Final verification
+- [ ] 5.1 Mobile checks: 375px, 768px, 1440px (no horizontal scroll).
+- [ ] 5.2 Security checks: CSRF blocks POST without token; hidden bypass removed.
+- [ ] 5.3 Performance checks: list pages load faster on large datasets.
 

@@ -1,8 +1,24 @@
 <?php
 /**
  * Admin - System Settings
- * Cemetery Records and Payment Management System
- * Bayan ng Oton, Lalawigan ng Iloilo
+ * Cemetery Records & Payment Management System
+ *
+ * ══════════════════════════════════════════════════════════════════════
+ * This page centralizes the values that records.php and
+ * payments_history.php currently hard-code as LGU_* constants and
+ * literal arrays ($paymentTypes, SITE_NAME, etc). Settings are stored
+ * as simple key/value rows in `system_settings` so they can be changed
+ * without editing code.
+ *
+ * IMPORTANT — to make records.php / payments_history.php actually use
+ * these values, replace their `define('LGU_...', N)` blocks and the
+ * hard-coded `$paymentTypes = [...]` array with calls to getSetting(),
+ * e.g.:
+ *     define('LGU_NICHE_5YR_YEARS', (int)getSetting('niche_5yr_years', 5));
+ *     $paymentTypes = getSettingList('payment_types', ['New Niche','Maintenance Fee','Exhume']);
+ * Until that swap is made, this page only edits the stored values —
+ * it does not change the currently-hard-coded behavior of those pages.
+ * ══════════════════════════════════════════════════════════════════════
  */
 
 require_once __DIR__ . '/../config/database.php';
@@ -11,742 +27,807 @@ require_once __DIR__ . '/../config/functions.php';
 
 requireAdmin();
 
-// ── AJAX-ONLY HANDLERS (must run before ANY output) ──────────────────────────
-// These return JSON and exit immediately.
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $__ajaxSection = $_POST['section'] ?? '';
-
-    if ($__ajaxSection === 'contact_support' || $__ajaxSection === 'st_update_status') {
-        ob_clean(); // discard any accidental buffered output
-        header('Content-Type: application/json; charset=utf-8');
-        global $db;
-
-        // ── getSetting helper (needed here before the main function definition) ──
-        if (!function_exists('_cs_getSetting')) {
-            function _cs_getSetting($key, $default = '') {
-                global $db;
-                try {
-                    $db->query("SELECT setting_value FROM system_settings WHERE setting_key = :key LIMIT 1");
-                    $db->bind(':key', $key);
-                    $row = $db->single();
-                    return $row ? $row['setting_value'] : $default;
-                } catch (\Exception $e) { return $default; }
-            }
-        }
-
-        if ($__ajaxSection === 'contact_support') {
-            $csSubject  = sanitize($_POST['cs_subject']      ?? '');
-            $csMessage  = sanitize($_POST['cs_message']      ?? '');
-            $csCategory = sanitize($_POST['cs_category']     ?? 'general');
-            $csSender   = sanitize($_POST['cs_sender_label'] ?? '');
-
-            if (empty($csSubject) || empty($csMessage)) {
-                echo json_encode(['success' => false, 'message' => 'Subject and message are required.']);
-                exit;
-            }
-
-            $categoryLabels = [
-                'general' => 'General Inquiry', 'bug' => 'Bug / System Error',
-                'access'  => 'Access / Login Issue', 'payment' => 'Payment Issue',
-                'record'  => 'Record / Data Issue', 'other' => 'Other',
-            ];
-            $categoryLabel = $categoryLabels[$csCategory] ?? ucfirst($csCategory);
-
-            $saved = false;
-            try {
-                $db->query("CREATE TABLE IF NOT EXISTS support_tickets (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    user_id INT NOT NULL,
-                    sender_name VARCHAR(255) NOT NULL,
-                    category VARCHAR(80) NOT NULL DEFAULT 'general',
-                    subject VARCHAR(255) NOT NULL,
-                    message TEXT NOT NULL,
-                    status ENUM('open','in_progress','resolved','closed') NOT NULL DEFAULT 'open',
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-                $db->execute();
-            } catch (\Throwable $e) { /* table may already exist */ }
-
-            try {
-                $db->query("INSERT INTO support_tickets (user_id, sender_name, category, subject, message)
-                            VALUES (:uid, :sender, :cat, :subj, :msg)");
-                $db->bind(':uid',    $_SESSION['user_id'] ?? 0);
-                $db->bind(':sender', $csSender);
-                $db->bind(':cat',    $csCategory);
-                $db->bind(':subj',   $csSubject);
-                $db->bind(':msg',    $csMessage);
-                $db->execute();
-                $saved = true;
-            } catch (\Throwable $e) { $saved = false; }
-
-            // Also notify admin via email if SMTP configured
-            $emailSent = false;
-            $adminEmail = _cs_getSetting('office_email', defined('ADMIN_EMAIL') ? ADMIN_EMAIL : '');
-            if (!empty($adminEmail) && function_exists('sendEmail')) {
-                $emailBody = '<h3>📬 New Support Ticket</h3>
-                    <table style="border-collapse:collapse;width:100%;font-size:14px;">
-                        <tr><td style="padding:6px 12px;font-weight:600;background:#f8fafc;width:130px;">From</td><td style="padding:6px 12px;">' . htmlspecialchars($csSender) . '</td></tr>
-                        <tr><td style="padding:6px 12px;font-weight:600;background:#f8fafc;">Category</td><td style="padding:6px 12px;">' . htmlspecialchars($categoryLabel) . '</td></tr>
-                        <tr><td style="padding:6px 12px;font-weight:600;background:#f8fafc;">Subject</td><td style="padding:6px 12px;">' . htmlspecialchars($csSubject) . '</td></tr>
-                        <tr><td style="padding:6px 12px;font-weight:600;background:#f8fafc;vertical-align:top;">Message</td><td style="padding:6px 12px;">' . nl2br(htmlspecialchars($csMessage)) . '</td></tr>
-                        <tr><td style="padding:6px 12px;font-weight:600;background:#f8fafc;">Submitted</td><td style="padding:6px 12px;">' . date('F j, Y g:i A') . '</td></tr>
-                    </table>';
-                try { $emailSent = sendEmail($adminEmail, '[Support] ' . $csSubject, $emailBody); } catch (\Throwable $e) {}
-            }
-
-            if (function_exists('logAudit')) {
-                logAudit($_SESSION['user_id'] ?? 0, 'contact_support', 'Submitted support ticket: ' . $csSubject);
-            }
-
-            echo json_encode($saved || $emailSent
-                ? ['success' => true,  'message' => 'Your message has been sent. The admin will get back to you soon.']
-                : ['success' => false, 'message' => 'Failed to save your ticket. Please try again or contact admin directly.']
-            );
-            exit;
-        }
-
-        if ($__ajaxSection === 'st_update_status') {
-            $ticketId  = (int)($_POST['ticket_id'] ?? 0);
-            $newStatus = sanitize($_POST['status'] ?? 'open');
-            $allowed   = ['open', 'in_progress', 'resolved', 'closed'];
-            if (!$ticketId || !in_array($newStatus, $allowed, true)) {
-                echo json_encode(['success' => false, 'message' => 'Invalid parameters.']);
-                exit;
-            }
-            try {
-                $db->query("UPDATE support_tickets SET status = :status, updated_at = NOW() WHERE id = :id");
-                $db->bind(':status', $newStatus);
-                $db->bind(':id',     $ticketId);
-                $db->execute();
-                if (function_exists('logAudit')) {
-                    logAudit($_SESSION['user_id'] ?? 0, 'update_ticket_status', "Ticket #{$ticketId} → {$newStatus}");
-                }
-                echo json_encode(['success' => true]);
-            } catch (\Throwable $e) {
-                echo json_encode(['success' => false, 'message' => 'DB error: ' . $e->getMessage()]);
-            }
-            exit;
-        }
-    }
-}
-// ── END AJAX-ONLY HANDLERS ────────────────────────────────────────────────────
-
 $pageTitle = 'System Settings';
 global $db;
 
-$error   = '';
-$success = '';
-$messageType = 'success';
+// ══════════════════════════════════════════════════════════════════════
+// DB MIGRATION — settings key/value store (idempotent)
+// ══════════════════════════════════════════════════════════════════════
+try {
+    $db->query("
+        CREATE TABLE IF NOT EXISTS system_settings (
+            setting_key   VARCHAR(100) NOT NULL PRIMARY KEY,
+            setting_value LONGTEXT     NULL,
+            updated_at    DATETIME     NULL DEFAULT NULL,
+            updated_by    VARCHAR(150) NULL DEFAULT NULL
+        )
+    ");
+    $db->execute();
+} catch (\Throwable $e) { /* silently skip */ }
 
-// ── LOAD CURRENT SETTINGS ─────────────────────────────────────────────────────
-function getSetting($key, $default = '') {
-    global $db;
-    try {
-        $db->query("SELECT setting_value FROM system_settings WHERE setting_key = :key LIMIT 1");
-        $db->bind(':key', $key);
-        $row = $db->single();
-        return $row ? $row['setting_value'] : $default;
-    } catch (Exception $e) {
-        return $default;
-    }
-}
+// ══════════════════════════════════════════════════════════════════════
+// DEFAULTS — mirrors the LGU_* constants / literals in records.php
+// and payments_history.php
+// ══════════════════════════════════════════════════════════════════════
+$SETTINGS_DEFAULTS = [
+    // Organization / Site
+    'site_name'                 => 'Cemetery Records & Payment Management System',
+    'site_address'               => '',
+    'site_contact_email'         => '',
+    'site_contact_phone'         => '',
+    'site_logo_url'              => '',
 
-function saveSetting($key, $value) {
-    global $db;
-    $db->query("INSERT INTO system_settings (setting_key, setting_value, updated_at)
-                VALUES (:key, :val, NOW())
-                ON DUPLICATE KEY UPDATE setting_value = :val2, updated_at = NOW()");
-    $db->bind(':key',  $key);
-    $db->bind(':val',  $value);
-    $db->bind(':val2', $value);
-    return $db->execute();
-}
+    // LGU Monitoring Policy (years)
+    'niche_5yr_years'            => '5',
+    'annual_notify_years'        => '1',
+    'annual_warning_years'       => '2',
+    'annual_overdue_years'       => '3',
+    'no_penalty_policy'          => '1', // 1 = enforced, always on per LGU Rule 3
 
-// ── HANDLE SAVE ───────────────────────────────────────────────────────────────
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $section = $_POST['section'] ?? '';
+    // Payment particulars (comma-separated, order preserved)
+    'payment_types'              => 'New Niche,Maintenance Fee,Exhume',
 
-    if ($section === 'general') {
-        saveSetting('site_name',         sanitize($_POST['site_name'] ?? ''));
-        saveSetting('lgu_name',          sanitize($_POST['lgu_name'] ?? ''));
-        saveSetting('office_address',    sanitize($_POST['office_address'] ?? ''));
-        saveSetting('office_phone',      sanitize($_POST['office_phone'] ?? ''));
-        saveSetting('office_email',      sanitize($_POST['office_email'] ?? ''));
-        saveSetting('site_url',          sanitize($_POST['site_url'] ?? ''));
-        logAudit($_SESSION['user_id'], 'update_settings', 'Updated general settings');
-        $success = '✅ General settings saved successfully.';
-    }
+    // Email / Reminders
+    'enable_email_reminders'     => '1',
+    'reminder_from_name'         => 'Cemetery Records Office',
+    'reminder_signature'         => '',
+    'reminder_notification_subject' => 'Reminder: Annual Payment Due — {record_code}',
+    'reminder_warning_subject'      => 'Warning: Annual Payment 2 Years Unpaid — {record_code}',
+    'reminder_overdue_subject'      => 'URGENT: Annual Payment Overdue (Year 3) — {record_code}',
 
-    if ($section === 'payment') {
-        saveSetting('default_maintenance_fee', floatval($_POST['default_maintenance_fee'] ?? 500));
-        saveSetting('payment_due_days',        (int)($_POST['payment_due_days'] ?? 365));
-        saveSetting('reminder_lead_days',      (int)($_POST['reminder_lead_days'] ?? 7));
-        saveSetting('penalty_rate',            floatval($_POST['penalty_rate'] ?? 25));
-        saveSetting('pullout_years',           (int)($_POST['pullout_years'] ?? 5));
-        saveSetting('allow_partial_maintenance', isset($_POST['allow_partial_maintenance']) ? '1' : '0');
-        logAudit($_SESSION['user_id'], 'update_settings', 'Updated payment settings');
-        $success = '✅ Payment settings saved successfully.';
-    }
-
-    if ($section === 'email') {
-        saveSetting('smtp_host',      sanitize($_POST['smtp_host'] ?? ''));
-        saveSetting('smtp_port',      (int)($_POST['smtp_port'] ?? 587));
-        saveSetting('smtp_username',  sanitize($_POST['smtp_username'] ?? ''));
-        saveSetting('smtp_from_name', sanitize($_POST['smtp_from_name'] ?? ''));
-        saveSetting('smtp_encryption', sanitize($_POST['smtp_encryption'] ?? 'tls'));
-        if (!empty($_POST['smtp_password'])) {
-            saveSetting('smtp_password', $_POST['smtp_password']);
-        }
-        logAudit($_SESSION['user_id'], 'update_settings', 'Updated email/SMTP settings');
-        $success = '✅ Email settings saved successfully.';
-    }
-
-    if ($section === 'reminder') {
-        saveSetting('auto_reminder_enabled', isset($_POST['auto_reminder_enabled']) ? '1' : '0');
-        saveSetting('reminder_frequency',   sanitize($_POST['reminder_frequency'] ?? 'monthly'));
-        saveSetting('reminder_lead_days',   (int)($_POST['reminder_lead_days'] ?? 7));
-        saveSetting('due_alert_days',       (int)($_POST['due_alert_days'] ?? 7));
-        logAudit($_SESSION['user_id'], 'update_settings', 'Updated reminder settings');
-        $success = '✅ Reminder settings saved successfully.';
-    }
-
-    if ($section === 'test_email') {
-        $testEmail = sanitize($_POST['test_email'] ?? '');
-        if (!empty($testEmail) && filter_var($testEmail, FILTER_VALIDATE_EMAIL)) {
-            $subject = 'Test Email — ' . getSetting('site_name', SITE_NAME);
-            $body = '<p>This is a test email from the Cemetery Records Management System.</p>
-                     <p>If you received this, your email configuration is working correctly.</p>
-                     <p><small>Sent: ' . date('F j, Y g:i A') . '</small></p>';
-            $sent = sendEmail($testEmail, $subject, $body);
-            $success = $sent ? "✅ Test email sent to <strong>{$testEmail}</strong>." : '❌ Failed to send test email. Check SMTP settings.';
-            $messageType = $sent ? 'success' : 'danger';
-        } else {
-            $error = '⚠️ Please enter a valid email address.';
-        }
-    }
-}
-
-// ── LOAD ALL SETTINGS ─────────────────────────────────────────────────────────
-$s = [
-    'site_name'                  => getSetting('site_name',  defined('SITE_NAME') ? SITE_NAME : 'Cemetery Records Management System'),
-    'lgu_name'                   => getSetting('lgu_name',   'Bayan ng Oton, Lalawigan ng Iloilo'),
-    'office_address'             => getSetting('office_address', ''),
-    'office_phone'               => getSetting('office_phone', defined('OFFICE_PHONE') ? OFFICE_PHONE : ''),
-    'office_email'               => getSetting('office_email', defined('ADMIN_EMAIL') ? ADMIN_EMAIL : ''),
-    'site_url'                   => getSetting('site_url',   defined('SITE_URL') ? SITE_URL : ''),
-    'default_maintenance_fee'    => getSetting('default_maintenance_fee', defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500),
-    'payment_due_days'           => getSetting('payment_due_days', defined('PAYMENT_DUE_DAYS') ? PAYMENT_DUE_DAYS : 365),
-    'reminder_lead_days'         => getSetting('reminder_lead_days', 7),
-    'due_alert_days'             => getSetting('due_alert_days', 7),
-    'penalty_rate'               => getSetting('penalty_rate', 25),
-    'pullout_years'              => getSetting('pullout_years', 5),
-    'allow_partial_maintenance'  => getSetting('allow_partial_maintenance', '1'),
-    'smtp_host'                  => getSetting('smtp_host',      defined('SMTP_HOST') ? SMTP_HOST : ''),
-    'smtp_port'                  => getSetting('smtp_port',      defined('SMTP_PORT') ? SMTP_PORT : 587),
-    'smtp_username'              => getSetting('smtp_username',  defined('SMTP_USERNAME') ? SMTP_USERNAME : ''),
-    'smtp_from_name'             => getSetting('smtp_from_name', defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : ''),
-    'smtp_encryption'            => getSetting('smtp_encryption', 'tls'),
-    'auto_reminder_enabled'      => getSetting('auto_reminder_enabled', '1'),
-    'reminder_frequency'         => getSetting('reminder_frequency', 'monthly'),
+    // Records list behavior
+    'records_per_page'           => '25',
 ];
+
+// ══════════════════════════════════════════════════════════════════════
+// SETTINGS HELPERS
+// ══════════════════════════════════════════════════════════════════════
+if (!function_exists('getAllSettingsRaw')) {
+    function getAllSettingsRaw(): array {
+        global $db;
+        $out = [];
+        try {
+            $db->query("SELECT setting_key, setting_value FROM system_settings");
+            foreach ($db->resultSet() ?: [] as $row) {
+                $out[$row['setting_key']] = $row['setting_value'];
+            }
+        } catch (\Throwable $e) { /* ignore */ }
+        return $out;
+    }
+}
+
+if (!function_exists('getSetting')) {
+    function getSetting(string $key, $default = null) {
+        static $cache = null;
+        if ($cache === null) $cache = getAllSettingsRaw();
+        return array_key_exists($key, $cache) ? $cache[$key] : $default;
+    }
+}
+
+if (!function_exists('getSettingList')) {
+    function getSettingList(string $key, array $default = []): array {
+        $raw = getSetting($key, null);
+        if ($raw === null || trim($raw) === '') return $default;
+        return array_values(array_filter(array_map('trim', explode(',', $raw)), fn($v) => $v !== ''));
+    }
+}
+
+if (!function_exists('setSetting')) {
+    function setSetting(string $key, string $value, string $updatedBy = ''): bool {
+        global $db;
+        $db->query("
+            INSERT INTO system_settings (setting_key, setting_value, updated_at, updated_by)
+            VALUES (:k, :v, NOW(), :u)
+            ON DUPLICATE KEY UPDATE setting_value = :v2, updated_at = NOW(), updated_by = :u2
+        ");
+        $db->bind(':k',  $key);
+        $db->bind(':v',  $value);
+        $db->bind(':u',  $updatedBy);
+        $db->bind(':v2', $value);
+        $db->bind(':u2', $updatedBy);
+        return $db->execute();
+    }
+}
+
+// ── Seed defaults on first run (does not overwrite existing rows) ──────
+$existing = getAllSettingsRaw();
+foreach ($SETTINGS_DEFAULTS as $k => $v) {
+    if (!array_key_exists($k, $existing)) {
+        $db->query("INSERT IGNORE INTO system_settings (setting_key, setting_value, updated_at) VALUES (:k, :v, NOW())");
+        $db->bind(':k', $k);
+        $db->bind(':v', $v);
+        $db->execute();
+    }
+}
+
+$actorName = $_SESSION['user_name'] ?? $_SESSION['user_email'] ?? 'Admin';
+
+// ══════════════════════════════════════════════════════════════════════
+// POST HANDLER
+// ══════════════════════════════════════════════════════════════════════
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    $action = sanitize($_POST['action']);
+
+    // ── Save Organization Info ──
+    if ($action === 'save_org') {
+        setSetting('site_name',         sanitize($_POST['site_name'] ?? ''),         $actorName);
+        setSetting('site_address',      sanitize($_POST['site_address'] ?? ''),      $actorName);
+        setSetting('site_contact_email',sanitize($_POST['site_contact_email'] ?? ''),$actorName);
+        setSetting('site_contact_phone',sanitize($_POST['site_contact_phone'] ?? ''),$actorName);
+        setSetting('site_logo_url',     sanitize($_POST['site_logo_url'] ?? ''),     $actorName);
+        logAudit(getCurrentUserId(), 'settings_update', 'Organization info updated.');
+        setFlashMessage('success', '✅ Organization info saved.');
+        header('Location: settings.php?section=org&status=saved'); exit;
+    }
+
+    // ── Save LGU Monitoring Policy ──
+    elseif ($action === 'save_lgu') {
+        $niche    = max(1, (int)($_POST['niche_5yr_years']      ?? 5));
+        $notify   = max(1, (int)($_POST['annual_notify_years']  ?? 1));
+        $warning  = max(1, (int)($_POST['annual_warning_years'] ?? 2));
+        $overdue  = max(1, (int)($_POST['annual_overdue_years'] ?? 3));
+
+        // Enforce ascending order — Notification < Warning < Overdue
+        if (!($notify < $warning && $warning < $overdue)) {
+            setFlashMessage('danger', '⚠️ Years must increase: Notification < Warning < Overdue. Settings were not saved.');
+            header('Location: settings.php?section=lgu&status=error'); exit;
+        }
+
+        setSetting('niche_5yr_years',      (string)$niche,   $actorName);
+        setSetting('annual_notify_years',  (string)$notify,  $actorName);
+        setSetting('annual_warning_years', (string)$warning, $actorName);
+        setSetting('annual_overdue_years', (string)$overdue, $actorName);
+        // Rule 3 — no penalty ever. Kept as a locked/reference toggle, not user-disable-able.
+        setSetting('no_penalty_policy', '1', $actorName);
+
+        logAudit(getCurrentUserId(), 'settings_update',
+            "LGU policy updated — Niche5yr=$niche, Notify=$notify, Warning=$warning, Overdue=$overdue");
+        setFlashMessage('success', '✅ LGU monitoring policy saved.');
+        header('Location: settings.php?section=lgu&status=saved'); exit;
+    }
+
+    // ── Save Payment Types ──
+    elseif ($action === 'save_payment_types') {
+        $typesRaw = $_POST['payment_types'] ?? '';
+        $types = array_values(array_filter(array_map('trim', explode(',', $typesRaw)), fn($v) => $v !== ''));
+        if (empty($types)) {
+            setFlashMessage('danger', '⚠️ You must keep at least one payment type. Settings were not saved.');
+            header('Location: settings.php?section=payment_types&status=error'); exit;
+        }
+        $clean = array_map(fn($t) => sanitize($t), $types);
+        setSetting('payment_types', implode(',', $clean), $actorName);
+        logAudit(getCurrentUserId(), 'settings_update', 'Payment particulars list updated: ' . implode(', ', $clean));
+        setFlashMessage('success', '✅ Payment particulars saved.');
+        header('Location: settings.php?section=payment_types&status=saved'); exit;
+    }
+
+    // ── Save Email / Reminder settings ──
+    elseif ($action === 'save_email') {
+        setSetting('enable_email_reminders', isset($_POST['enable_email_reminders']) ? '1' : '0', $actorName);
+        setSetting('reminder_from_name',     sanitize($_POST['reminder_from_name'] ?? ''),        $actorName);
+        setSetting('reminder_signature',     sanitize($_POST['reminder_signature'] ?? ''),        $actorName);
+        setSetting('reminder_notification_subject', sanitize($_POST['reminder_notification_subject'] ?? ''), $actorName);
+        setSetting('reminder_warning_subject',      sanitize($_POST['reminder_warning_subject'] ?? ''),      $actorName);
+        setSetting('reminder_overdue_subject',      sanitize($_POST['reminder_overdue_subject'] ?? ''),      $actorName);
+        logAudit(getCurrentUserId(), 'settings_update', 'Email / reminder settings updated.');
+        setFlashMessage('success', '✅ Email & reminder settings saved.');
+        header('Location: settings.php?section=email&status=saved'); exit;
+    }
+
+    // ── Save Display settings ──
+    elseif ($action === 'save_display') {
+        $perPage = max(5, min(200, (int)($_POST['records_per_page'] ?? 25)));
+        setSetting('records_per_page', (string)$perPage, $actorName);
+        logAudit(getCurrentUserId(), 'settings_update', "Records per page set to $perPage.");
+        setFlashMessage('success', '✅ Display settings saved.');
+        header('Location: settings.php?section=display&status=saved'); exit;
+    }
+
+    // ── Reset a section to defaults ──
+    elseif ($action === 'reset_section') {
+        $section = sanitize($_POST['section'] ?? '');
+        $sectionKeys = [
+            'org'           => ['site_name','site_address','site_contact_email','site_contact_phone','site_logo_url'],
+            'lgu'           => ['niche_5yr_years','annual_notify_years','annual_warning_years','annual_overdue_years'],
+            'payment_types' => ['payment_types'],
+            'email'         => ['enable_email_reminders','reminder_from_name','reminder_signature','reminder_notification_subject','reminder_warning_subject','reminder_overdue_subject'],
+            'display'       => ['records_per_page'],
+        ];
+        if (isset($sectionKeys[$section])) {
+            foreach ($sectionKeys[$section] as $k) {
+                setSetting($k, $SETTINGS_DEFAULTS[$k] ?? '', $actorName);
+            }
+            logAudit(getCurrentUserId(), 'settings_reset', "Settings section '$section' reset to defaults.");
+            setFlashMessage('success', '↺ Section reset to default values.');
+        } else {
+            setFlashMessage('danger', 'Unknown settings section.');
+        }
+        header('Location: settings.php?section=' . urlencode($section) . '&status=reset'); exit;
+    }
+
+    header('Location: settings.php'); exit;
+}
+
+// ── Reload settings fresh (after any POST redirect above this never runs, but on GET it will) ──
+$existing = getAllSettingsRaw();
+$get = fn($k) => $existing[$k] ?? ($SETTINGS_DEFAULTS[$k] ?? '');
+
+$activeSection = sanitize($_GET['section'] ?? 'org');
+$validSections = ['org','lgu','payment_types','email','display'];
+if (!in_array($activeSection, $validSections)) $activeSection = 'org';
+
+$flash = getFlashMessage();
 ?>
 <?php include_once __DIR__ . '/../templates/header.php'; ?>
 
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+
 <style>
-/* ── SETTINGS HEADER ────────────────────────────────────────────────────── */
-.settings-header {
-    background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 60%, #0c4a6e 100%);
-    border-radius: 16px; padding: 1.5rem 2rem; margin-bottom: 1.5rem; color: #fff;
-    position: relative; overflow: hidden;
-    box-shadow: 0 6px 20px rgba(15,23,42,.2);
-}
-.settings-header::before {
-    content:''; position:absolute; inset:0;
-    background:url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='%23ffffff' fill-opacity='0.03'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/svg%3E");
-    pointer-events: none;
-}
-.settings-header h2 { color:#fff; margin:0; font-size:1.45rem; font-weight:800; position:relative; }
-.settings-header p  { color:rgba(255,255,255,.7); margin:.25rem 0 0; font-size:.84rem; position:relative; }
-
-/* ── NAV TABS ──────────────────────────────────────────────────────────── */
-.settings-nav { display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:1.5rem; }
-.settings-nav .nav-tab {
-    padding:.5rem 1.2rem; border-radius:10px; font-size:.84rem; font-weight:600;
-    border:1.5px solid #e2e8f0; cursor:pointer; transition:all .15s;
-    background:#fff; color:#475569; text-decoration:none;
-    display:inline-flex; align-items:center; gap:.4rem;
-}
-.settings-nav .nav-tab.active,
-.settings-nav .nav-tab:hover { background:#0c4a6e; color:#fff; border-color:#0c4a6e; }
-
-/* ── SECTION CARDS ──────────────────────────────────────────────────────── */
-.section-card {
-    background:#fff; border-radius:14px; border:1px solid #e2e8f0;
-    padding:1.75rem; margin-bottom:1.25rem;
-    box-shadow:0 2px 10px rgba(0,0,0,.05);
-    display:none;
-}
-.section-card.active { display:block; }
-.section-card h5 {
-    font-size:1rem; font-weight:800; color:#1e293b;
-    margin-bottom:1.25rem; padding-bottom:.75rem;
-    border-bottom:2px solid #f1f5f9;
-    display:flex; align-items:center; gap:.5rem;
+/* ══════════════════════════════════════════════════════════════════════
+   SETTINGS PAGE — shares design language with records.php / payments_history.php
+   ══════════════════════════════════════════════════════════════════════ */
+:root {
+    --st-bg:      #f5f6fa;
+    --st-surface: #ffffff;
+    --st-border:  #e8eaf0;
+    --st-navy:    #0d1b2a;
+    --st-ink:     #1c2536;
+    --st-sub:     #64748b;
+    --st-radius:  12px;
+    --st-shadow:  0 2px 12px rgba(13,27,42,.08);
 }
 
-/* ── FORM ELEMENTS ─────────────────────────────────────────────────────── */
-.form-label { font-weight:600; font-size:.85rem; color:#374151 !important; }
-.form-text  { font-size:.76rem; color:#64748b; }
-.form-control, .form-select {
-    border-radius:9px; border:1.5px solid #e2e8f0; font-size:.87rem;
-    color:#1e293b !important; background:#fff !important;
-    transition:border-color .15s, box-shadow .15s;
-}
-.form-control:focus, .form-select:focus {
-    border-color:#0c4a6e; box-shadow:0 0 0 3px rgba(12,74,110,.12);
-}
-.input-group-text { background:#f8fafc; border-color:#e2e8f0; font-size:.87rem; color:#475569; }
+.st-page { font-family:'Sora',sans-serif; background:var(--st-bg); min-height:100vh; }
 
-/* ── LGU RULES INFO BOX ────────────────────────────────────────────────── */
-.lgu-rules-box {
-    background:linear-gradient(135deg,#f0f9ff,#e0f2fe);
-    border:1px solid #bae6fd; border-radius:12px;
-    padding:1.1rem 1.4rem; margin-bottom:1.25rem;
+/* HEADER */
+.st-header {
+    background:linear-gradient(135deg,#0d1b2a 0%,#1e3a5f 50%,#0d2d4a 100%);
+    border-radius:16px; padding:1.5rem 2rem; margin-bottom:1.5rem;
+    display:flex; align-items:center; justify-content:space-between;
+    flex-wrap:wrap; gap:1rem; box-shadow:0 6px 28px rgba(13,27,42,.3);
+    position:relative; overflow:hidden;
 }
-.lgu-rules-box h6 { color:#0c4a6e; font-weight:800; font-size:.85rem; margin-bottom:.6rem; }
-.rule-item { display:flex; align-items:flex-start; gap:.5rem; margin-bottom:.4rem; font-size:.82rem; color:#374151; }
-.rule-dot  { width:8px; height:8px; border-radius:50%; flex-shrink:0; margin-top:4px; }
+.st-header::before { content:''; position:absolute; top:-40px; right:-40px; width:200px; height:200px; border-radius:50%; background:rgba(37,99,235,.12); pointer-events:none; }
+.st-header h2 { margin:0; font-size:1.35rem; font-weight:800; color:#fff; display:flex; align-items:center; gap:.6rem; letter-spacing:-.02em; }
+.st-header p  { margin:.3rem 0 0; color:rgba(255,255,255,.6); font-size:.8rem; }
+.st-header-actions { display:flex; gap:.6rem; flex-wrap:wrap; align-items:center; }
 
-/* ── SUBMIT BUTTONS ─────────────────────────────────────────────────────── */
-.btn-save-general  { background:linear-gradient(135deg,#1a56db,#1e40af); border:none; }
-.btn-save-payment  { background:linear-gradient(135deg,#059669,#065f46); border:none; }
-.btn-save-email    { background:linear-gradient(135deg,#d97706,#b45309); border:none; }
-.btn-save-reminder { background:linear-gradient(135deg,#dc2626,#991b1b); border:none; }
-.btn-save-general:hover,.btn-save-payment:hover,.btn-save-email:hover,.btn-save-reminder:hover { opacity:.9; }
+.st-btn { display:inline-flex; align-items:center; gap:.4rem; padding:.48rem 1.1rem; border-radius:9px; font-size:.78rem; font-weight:700; text-decoration:none; border:none; cursor:pointer; transition:all .2s; white-space:nowrap; font-family:'Sora',sans-serif; }
+.st-btn:hover { transform:translateY(-1px); text-decoration:none; }
+.st-btn-primary { background:#2563eb; color:#fff; box-shadow:0 2px 10px rgba(37,99,235,.35); }
+.st-btn-primary:hover { background:#1d4ed8; color:#fff; }
+.st-btn-ghost { background:rgba(255,255,255,.12); color:#fff; border:1px solid rgba(255,255,255,.2); }
+.st-btn-ghost:hover { background:rgba(255,255,255,.2); color:#fff; }
+.st-btn-outline { background:#fff; color:#374151; border:1px solid var(--st-border); }
+.st-btn-outline:hover { background:#f8fafc; color:#1e293b; }
 
-/* Global fixes */
-.container-fluid, .card, table td, table th { color:#1e293b; }
-.navbar, .navbar * { color:#000 !important; }
+/* FLASH */
+.flash-alert   { display:flex; align-items:center; gap:10px; padding:11px 16px; border-radius:11px; font-size:.82rem; font-weight:500; margin-bottom:16px; border:1px solid transparent; }
+.flash-success { background:#f0fdf4; color:#15803d; border-color:#bbf7d0; }
+.flash-danger  { background:#fff1f2; color:#be123c; border-color:#fecdd3; }
+
+/* LAYOUT — sidebar nav + content */
+.st-layout { display:flex; gap:1.25rem; align-items:flex-start; }
+.st-nav {
+    background:var(--st-surface); border:1px solid var(--st-border); border-radius:16px;
+    box-shadow:var(--st-shadow); width:250px; flex-shrink:0; overflow:hidden;
+    position:sticky; top:1rem;
+}
+.st-nav-item {
+    display:flex; align-items:center; gap:.6rem; padding:.85rem 1.1rem;
+    font-size:.82rem; font-weight:600; color:#475569; text-decoration:none;
+    border-left:3px solid transparent; transition:all .15s; border-bottom:1px solid #f8fafc;
+}
+.st-nav-item:last-child { border-bottom:none; }
+.st-nav-item:hover { background:#f8fafc; color:#1e293b; text-decoration:none; }
+.st-nav-item.active { background:#eff6ff; color:#1d4ed8; border-left-color:#2563eb; font-weight:700; }
+.st-nav-item i { font-size:.95rem; width:18px; text-align:center; }
+
+.st-content { flex:1; min-width:0; }
+
+/* CARD */
+.st-card { background:var(--st-surface); border:1px solid var(--st-border); border-radius:16px; box-shadow:var(--st-shadow); overflow:hidden; margin-bottom:1.25rem; }
+.st-card-header { padding:1.1rem 1.4rem; border-bottom:1px solid #f1f5f9; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.6rem; }
+.st-card-title { font-size:1rem; font-weight:800; color:var(--st-ink); margin:0; display:flex; align-items:center; gap:.55rem; }
+.st-card-sub { font-size:.78rem; color:var(--st-sub); margin:.2rem 0 0; }
+.st-card-body { padding:1.4rem; }
+
+.st-form-label { font-size:.72rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em; color:var(--st-sub); margin-bottom:.35rem; display:block; }
+.st-form-hint  { font-size:.72rem; color:#94a3b8; margin-top:.3rem; }
+.st-card-body .form-control,
+.st-card-body .form-select { font-size:.85rem; color:#1c2536 !important; background:#f8fafc !important; border:1.5px solid #e2e8f0; border-radius:9px; padding:.55rem .8rem; font-family:'Sora',sans-serif; transition:border-color .2s,box-shadow .2s; }
+.st-card-body .form-control:focus,
+.st-card-body .form-select:focus { border-color:#2563eb; box-shadow:0 0 0 3px rgba(37,99,235,.1); outline:none; }
+.st-card-body textarea.form-control { resize:vertical; }
+
+.st-row { display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin-bottom:1rem; }
+.st-row-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:1rem; margin-bottom:1rem; }
+.st-field { margin-bottom:1rem; }
+
+.st-footer-actions { display:flex; justify-content:space-between; align-items:center; padding:1rem 1.4rem; background:#f8fafc; border-top:1px solid var(--st-border); gap:.6rem; flex-wrap:wrap; }
+
+/* Toggle switch */
+.st-switch-row { display:flex; align-items:center; justify-content:space-between; padding:.85rem 0; border-bottom:1px solid #f8fafc; }
+.st-switch-row:last-child { border-bottom:none; }
+.st-switch-label { font-size:.85rem; font-weight:600; color:var(--st-ink); }
+.st-switch-desc  { font-size:.74rem; color:var(--st-sub); margin-top:2px; }
+.st-switch { position:relative; width:44px; height:24px; flex-shrink:0; }
+.st-switch input { opacity:0; width:0; height:0; }
+.st-switch-slider { position:absolute; cursor:pointer; inset:0; background:#cbd5e1; border-radius:24px; transition:.2s; }
+.st-switch-slider::before { content:''; position:absolute; height:18px; width:18px; left:3px; bottom:3px; background:#fff; border-radius:50%; transition:.2s; box-shadow:0 1px 3px rgba(0,0,0,.3); }
+.st-switch input:checked + .st-switch-slider { background:#2563eb; }
+.st-switch input:checked + .st-switch-slider::before { transform:translateX(20px); }
+
+/* LGU timeline preview */
+.lgu-preview { background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:1rem 1.2rem; margin-bottom:1.25rem; }
+.lgu-preview-title { font-size:.72rem; font-weight:800; text-transform:uppercase; letter-spacing:.06em; color:var(--st-sub); margin-bottom:.85rem; display:flex; align-items:center; gap:.4rem; }
+.lgu-timeline { display:flex; align-items:center; gap:0; flex-wrap:wrap; }
+.lgu-step { display:flex; flex-direction:column; align-items:center; gap:.3rem; min-width:100px; position:relative; }
+.lgu-step .dot { width:14px; height:14px; border-radius:50%; }
+.lgu-step .lbl { font-size:.68rem; font-weight:700; text-align:center; }
+.lgu-step .yr  { font-size:.62rem; color:#94a3b8; font-family:'JetBrains Mono',monospace; }
+.lgu-arrow { flex:1; height:2px; background:#e2e8f0; min-width:24px; margin:0 4px; position:relative; top:-14px; }
+.lgu-dot-active   { background:#10b981; }
+.lgu-dot-notif    { background:#eab308; }
+.lgu-dot-warn     { background:#f97316; }
+.lgu-dot-overdue  { background:#dc2626; }
+.lgu-dot-delinq   { background:#7c3aed; }
+
+/* Payment types tag editor */
+.tag-editor { display:flex; flex-wrap:wrap; gap:.4rem; padding:.6rem; background:#f8fafc; border:1.5px solid #e2e8f0; border-radius:9px; min-height:48px; }
+.tag-chip { display:inline-flex; align-items:center; gap:6px; background:#eff6ff; color:#1e40af; border:1.5px solid #bfdbfe; border-radius:20px; padding:.3rem .7rem .3rem .9rem; font-size:.78rem; font-weight:600; }
+.tag-chip button { background:none; border:none; color:#1e40af; opacity:.6; cursor:pointer; font-size:.85rem; line-height:1; padding:0; }
+.tag-chip button:hover { opacity:1; }
+.tag-add-input { border:none; background:transparent; outline:none; font-size:.82rem; font-family:'Sora',sans-serif; flex:1; min-width:140px; padding:.3rem; }
+
+/* No-penalty badge */
+.locked-policy-badge { display:inline-flex; align-items:center; gap:6px; font-size:.72rem; font-weight:700; padding:.35rem .8rem; border-radius:20px; background:#f0fdf4; color:#065f46; border:1.5px solid #bbf7d0; }
+
+.setting-updated-note { font-size:.7rem; color:#94a3b8; margin-top:.3rem; }
+
+@media (max-width:900px) {
+    .st-layout { flex-direction:column; }
+    .st-nav { width:100%; position:static; display:flex; overflow-x:auto; }
+    .st-nav-item { border-left:none; border-bottom:3px solid transparent; white-space:nowrap; }
+    .st-nav-item.active { border-left:none; border-bottom-color:#2563eb; }
+    .st-row, .st-row-3 { grid-template-columns:1fr; }
+}
 </style>
 
-<div class="container-fluid px-4">
+<div class="st-page">
+<div class="container-fluid px-4 py-3">
 
-<!-- Header -->
-<div class="settings-header d-flex justify-content-between align-items-center mt-3 flex-wrap gap-3">
+<?php if ($flash): ?>
+<div class="flash-alert flash-<?= $flash['type'] ?>">
+    <i class="bi bi-<?= $flash['type'] === 'success' ? 'check-circle-fill' : 'exclamation-triangle-fill' ?>"></i>
+    <?= htmlspecialchars($flash['message']) ?>
+</div>
+<?php endif; ?>
+
+<!-- PAGE HEADER -->
+<div class="st-header">
     <div>
-        <h2><i class="bi bi-gear-fill me-2"></i>System Settings</h2>
-        <p>Configure system behavior, LGU payment rules, email/SMTP, and reminder engine</p>
+        <h2><i class="bi bi-gear-fill"></i> System Settings</h2>
+        <p>Configure LGU monitoring policy, organization info, payment particulars, and reminder emails.</p>
     </div>
-    <a href="dashboard.php" class="btn btn-light btn-sm fw-bold" style="position:relative;">
-        <i class="bi bi-speedometer2 me-1"></i>Dashboard
-    </a>
+    <div class="st-header-actions">
+        <a href="records.php" class="st-btn st-btn-ghost"><i class="bi bi-table"></i> Records Management</a>
+        <a href="payments_history.php" class="st-btn st-btn-ghost"><i class="bi bi-clock-history"></i> Payments History</a>
+    </div>
 </div>
 
-<!-- Alerts -->
-<?php if (!empty($success)): ?>
-<div class="alert alert-<?= $messageType ?> alert-dismissible fade show shadow-sm" style="border-radius:10px;">
-    <i class="bi bi-check-circle-fill me-2"></i><?= $success ?>
-    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-</div>
-<?php endif; ?>
-<?php if (!empty($error)): ?>
-<div class="alert alert-danger alert-dismissible fade show shadow-sm" style="border-radius:10px;">
-    <i class="bi bi-exclamation-triangle me-2"></i><?= $error ?>
-    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-</div>
-<?php endif; ?>
+<div class="st-layout">
 
-<!-- Navigation Tabs -->
-<div class="settings-nav">
-    <a class="nav-tab active" data-section="general" href="#">
-        <i class="bi bi-building"></i>General
-    </a>
-    <a class="nav-tab" data-section="payment" href="#">
-        <i class="bi bi-cash-stack"></i>Payment Rules
-    </a>
-    <a class="nav-tab" data-section="email" href="#">
-        <i class="bi bi-envelope"></i>Email / SMTP
-    </a>
-    <a class="nav-tab" data-section="reminder" href="#">
-        <i class="bi bi-bell"></i>Notification Engine
-    </a>
-    <a class="nav-tab" data-section="support" href="#">
-        <i class="bi bi-headset"></i>Support Tickets
-    </a>
-</div>
-
-<!-- ── GENERAL SETTINGS ────────────────────────────────────────────────────── -->
-<div class="section-card active" id="section-general">
-    <h5><i class="bi bi-building text-primary"></i>General / Organization Settings</h5>
-    <form method="POST">
-        <input type="hidden" name="section" value="general">
-        <div class="row g-3">
-            <div class="col-md-6">
-                <label class="form-label">System Name</label>
-                <input type="text" class="form-control" name="site_name" value="<?= htmlspecialchars($s['site_name']) ?>" required>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">LGU / Organization Name</label>
-                <input type="text" class="form-control" name="lgu_name" value="<?= htmlspecialchars($s['lgu_name']) ?>">
-            </div>
-            <div class="col-md-12">
-                <label class="form-label">Office Address</label>
-                <input type="text" class="form-control" name="office_address" value="<?= htmlspecialchars($s['office_address']) ?>" placeholder="Bayan ng Oton, Iloilo…">
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Office Phone</label>
-                <input type="text" class="form-control" name="office_phone" value="<?= htmlspecialchars($s['office_phone']) ?>" placeholder="+63…">
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Office Email</label>
-                <input type="email" class="form-control" name="office_email" value="<?= htmlspecialchars($s['office_email']) ?>">
-            </div>
-            <div class="col-md-12">
-                <label class="form-label">Site URL</label>
-                <input type="url" class="form-control" name="site_url" value="<?= htmlspecialchars($s['site_url']) ?>" placeholder="https://…">
-                <div class="form-text">Used for links in emails and receipts.</div>
-            </div>
-        </div>
-        <div class="d-flex justify-content-end mt-3">
-            <button type="submit" class="btn text-white fw-bold btn-save-general px-4">
-                <i class="bi bi-save me-1"></i>Save General Settings
-            </button>
-        </div>
-    </form>
-</div>
-
-<!-- ── PAYMENT SETTINGS ───────────────────────────────────────────────────── -->
-<div class="section-card" id="section-payment">
-    <h5><i class="bi bi-cash-stack text-success"></i>Payment Rules & LGU Fees</h5>
-
-    <div class="lgu-rules-box">
-        <h6><i class="bi bi-info-circle me-2"></i>LGU Payment Status Rules (Bayan ng Oton)</h6>
-        <div class="rule-item"><span class="rule-dot" style="background:#22c55e;"></span><span>🟢 <strong>ACTIVE</strong> — Payments up to date. No overdue balance. No action required.</span></div>
-        <div class="rule-item"><span class="rule-dot" style="background:#eab308;"></span><span>🟡 <strong>DUE</strong> — Payment due within <strong>7 days</strong>. System sends reminder automatically.</span></div>
-        <div class="rule-item"><span class="rule-dot" style="background:#ef4444;"></span><span>🔴 <strong>DELINQUENT</strong> — Payment past due date. <strong>25% penalty</strong> applied to original amount.</span></div>
-        <div class="rule-item"><span class="rule-dot" style="background:#1e1b4b;"></span><span>⚫ <strong>PULL-OUT</strong> — Unpaid for <strong>5+ years</strong>. Immediate action required.</span></div>
+    <!-- SIDEBAR NAV -->
+    <div class="st-nav">
+        <a href="settings.php?section=org" class="st-nav-item <?= $activeSection==='org'?'active':'' ?>">
+            <i class="bi bi-building"></i> Organization Info
+        </a>
+        <a href="settings.php?section=lgu" class="st-nav-item <?= $activeSection==='lgu'?'active':'' ?>">
+            <i class="bi bi-shield-check"></i> LGU Monitoring Policy
+        </a>
+        <a href="settings.php?section=payment_types" class="st-nav-item <?= $activeSection==='payment_types'?'active':'' ?>">
+            <i class="bi bi-tags-fill"></i> Payment Particulars
+        </a>
+        <a href="settings.php?section=email" class="st-nav-item <?= $activeSection==='email'?'active':'' ?>">
+            <i class="bi bi-envelope-fill"></i> Email &amp; Reminders
+        </a>
+        <a href="settings.php?section=display" class="st-nav-item <?= $activeSection==='display'?'active':'' ?>">
+            <i class="bi bi-layout-text-window"></i> Display
+        </a>
     </div>
 
+    <!-- CONTENT -->
+    <div class="st-content">
+
+    <?php if ($activeSection === 'org'): ?>
+    <!-- ═══════════════════ ORGANIZATION INFO ═══════════════════ -->
     <form method="POST">
-        <input type="hidden" name="section" value="payment">
-        <div class="row g-3">
-            <div class="col-md-6">
-                <label class="form-label">Default Maintenance Fee (₱)</label>
-                <div class="input-group">
-                    <span class="input-group-text">₱</span>
-                    <input type="number" step="0.01" min="0" class="form-control" name="default_maintenance_fee"
-                        value="<?= htmlspecialchars($s['default_maintenance_fee']) ?>">
-                </div>
-                <div class="form-text">Applied when no specific maintenance fee is set per record.</div>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Payment Due Period (days)</label>
-                <input type="number" min="1" class="form-control" name="payment_due_days"
-                    value="<?= htmlspecialchars($s['payment_due_days']) ?>">
-                <div class="form-text">Days from payment date until next payment is due (default: 365).</div>
-            </div>
-            <div class="col-md-4">
-                <label class="form-label">Penalty Rate (%)</label>
-                <div class="input-group">
-                    <input type="number" step="0.1" min="0" max="100" class="form-control" name="penalty_rate"
-                        value="<?= htmlspecialchars($s['penalty_rate']) ?>">
-                    <span class="input-group-text">%</span>
-                </div>
-                <div class="form-text">Penalty applied to overdue payments (LGU default: 25%).</div>
-            </div>
-            <div class="col-md-4">
-                <label class="form-label">Due Alert Days</label>
-                <div class="input-group">
-                    <input type="number" min="1" class="form-control" name="reminder_lead_days"
-                        value="<?= htmlspecialchars($s['reminder_lead_days']) ?>">
-                    <span class="input-group-text">days</span>
-                </div>
-                <div class="form-text">Send reminder when payment is due within N days (LGU default: 7).</div>
-            </div>
-            <div class="col-md-4">
-                <label class="form-label">Pull-Out Threshold (years)</label>
-                <div class="input-group">
-                    <input type="number" min="1" class="form-control" name="pullout_years"
-                        value="<?= htmlspecialchars($s['pullout_years']) ?>">
-                    <span class="input-group-text">yrs</span>
-                </div>
-                <div class="form-text">Years of non-payment to trigger PULL-OUT status (LGU default: 5).</div>
-            </div>
-            <div class="col-12">
-                <div class="form-check">
-                    <input class="form-check-input" type="checkbox" name="allow_partial_maintenance"
-                        id="partialCheck" value="1"
-                        <?= $s['allow_partial_maintenance'] === '1' ? 'checked' : '' ?>>
-                    <label class="form-check-label fw-bold" for="partialCheck">
-                        Allow partial payments for Maintenance Fee
-                    </label>
-                    <div class="form-text">When enabled, payers can pay any amount toward their maintenance balance.</div>
+        <input type="hidden" name="action" value="save_org">
+        <div class="st-card">
+            <div class="st-card-header">
+                <div>
+                    <h3 class="st-card-title"><i class="bi bi-building" style="color:#2563eb;"></i> Organization Info</h3>
+                    <p class="st-card-sub">Shown on printed receipts, reminder emails, and page headers (SITE_NAME).</p>
                 </div>
             </div>
-        </div>
-        <div class="d-flex justify-content-end mt-3">
-            <button type="submit" class="btn text-white fw-bold btn-save-payment px-4">
-                <i class="bi bi-save me-1"></i>Save Payment Settings
-            </button>
-        </div>
-    </form>
-</div>
-
-<!-- ── EMAIL / SMTP SETTINGS ─────────────────────────────────────────────── -->
-<div class="section-card" id="section-email">
-    <h5><i class="bi bi-envelope text-warning"></i>Email / SMTP Configuration</h5>
-    <div class="alert alert-info" style="font-size:.83rem;border-radius:10px;">
-        <i class="bi bi-info-circle me-1"></i>
-        Configure SMTP to enable email reminders and payment notifications.
-        These values override what's in your <code>config/constants.php</code>.
-    </div>
-    <form method="POST">
-        <input type="hidden" name="section" value="email">
-        <div class="row g-3">
-            <div class="col-md-8">
-                <label class="form-label">SMTP Host</label>
-                <input type="text" class="form-control" name="smtp_host"
-                    value="<?= htmlspecialchars($s['smtp_host']) ?>" placeholder="smtp.gmail.com">
+            <div class="st-card-body">
+                <div class="st-field">
+                    <label class="st-form-label">Organization / Site Name</label>
+                    <input type="text" class="form-control" name="site_name" value="<?= htmlspecialchars($get('site_name')) ?>" placeholder="Cemetery Records &amp; Payment Management System">
+                </div>
+                <div class="st-field">
+                    <label class="st-form-label">Address</label>
+                    <input type="text" class="form-control" name="site_address" value="<?= htmlspecialchars($get('site_address')) ?>" placeholder="LGU Cemetery Office address…">
+                </div>
+                <div class="st-row">
+                    <div class="st-field mb-0">
+                        <label class="st-form-label">Contact Email</label>
+                        <input type="email" class="form-control" name="site_contact_email" value="<?= htmlspecialchars($get('site_contact_email')) ?>" placeholder="cemetery.office@lgu.gov.ph">
+                    </div>
+                    <div class="st-field mb-0">
+                        <label class="st-form-label">Contact Phone</label>
+                        <input type="text" class="form-control" name="site_contact_phone" value="<?= htmlspecialchars($get('site_contact_phone')) ?>" placeholder="(033) 000-0000">
+                    </div>
+                </div>
+                <div class="st-field">
+                    <label class="st-form-label">Logo URL</label>
+                    <input type="text" class="form-control" name="site_logo_url" value="<?= htmlspecialchars($get('site_logo_url')) ?>" placeholder="https://…/logo.png">
+                    <div class="st-form-hint">Optional — used on printed summaries if set.</div>
+                </div>
             </div>
-            <div class="col-md-4">
-                <label class="form-label">SMTP Port</label>
-                <input type="number" class="form-control" name="smtp_port"
-                    value="<?= htmlspecialchars($s['smtp_port']) ?>" placeholder="587">
+            <div class="st-footer-actions">
+                <button type="button" class="st-btn st-btn-outline" onclick="submitReset('org')">
+                    <i class="bi bi-arrow-counterclockwise"></i> Reset to Default
+                </button>
+                <button type="submit" class="st-btn st-btn-primary"><i class="bi bi-check-lg"></i> Save Organization Info</button>
             </div>
-            <div class="col-md-6">
-                <label class="form-label">SMTP Username / Email</label>
-                <input type="text" class="form-control" name="smtp_username"
-                    value="<?= htmlspecialchars($s['smtp_username']) ?>" placeholder="your@email.com">
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">SMTP Password</label>
-                <input type="password" class="form-control" name="smtp_password"
-                    placeholder="Leave blank to keep current">
-                <div class="form-text">Only fill this to change the saved password.</div>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">From Name</label>
-                <input type="text" class="form-control" name="smtp_from_name"
-                    value="<?= htmlspecialchars($s['smtp_from_name']) ?>" placeholder="LGU Cemetery Office">
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Encryption</label>
-                <select class="form-select" name="smtp_encryption">
-                    <option value="tls"  <?= $s['smtp_encryption']==='tls'  ? 'selected':'' ?>>TLS (port 587)</option>
-                    <option value="ssl"  <?= $s['smtp_encryption']==='ssl'  ? 'selected':'' ?>>SSL (port 465)</option>
-                    <option value="none" <?= $s['smtp_encryption']==='none' ? 'selected':'' ?>>None (port 25)</option>
-                </select>
-            </div>
-        </div>
-        <div class="d-flex justify-content-end mt-3">
-            <button type="submit" class="btn text-white fw-bold btn-save-email px-4">
-                <i class="bi bi-save me-1"></i>Save Email Settings
-            </button>
         </div>
     </form>
 
-    <hr class="my-4">
-    <h6 class="fw-bold">📧 Send Test Email</h6>
-    <p class="text-muted" style="font-size:.83rem;">Verify your SMTP configuration by sending a test email.</p>
-    <form method="POST" class="d-flex gap-2 align-items-end">
-        <input type="hidden" name="section" value="test_email">
-        <div class="flex-fill">
-            <label class="form-label">Test Recipient Email</label>
-            <input type="email" class="form-control" name="test_email" placeholder="admin@example.com">
-        </div>
-        <button type="submit" class="btn btn-outline-primary fw-bold" style="border-radius:9px;">
-            <i class="bi bi-send me-1"></i>Send Test
-        </button>
-    </form>
-</div>
-
-<!-- ── NOTIFICATION ENGINE SETTINGS ───────────────────────────────────────── -->
-<div class="section-card" id="section-reminder">
-    <h5><i class="bi bi-bell-fill text-danger"></i>Payment Notification Engine</h5>
-
-    <div class="lgu-rules-box">
-        <h6><i class="bi bi-cpu me-2"></i>How the Notification Engine Works</h6>
-        <div class="rule-item"><span class="rule-dot" style="background:#eab308;"></span><span>🟡 <strong>DUE Notification</strong> — Sent when payment due date is within the configured alert days.</span></div>
-        <div class="rule-item"><span class="rule-dot" style="background:#ef4444;"></span><span>🔴 <strong>DELINQUENT Notice</strong> — Sent when due date passes. Penalty (25%) calculated in email.</span></div>
-        <div class="rule-item"><span class="rule-dot" style="background:#1e1b4b;"></span><span>⚫ <strong>PULL-OUT Alert</strong> — Critical alert when record is unpaid for 5+ years.</span></div>
-    </div>
-
-    <form method="POST">
-        <input type="hidden" name="section" value="reminder">
-        <div class="row g-3">
-            <div class="col-12">
-                <div class="form-check form-switch">
-                    <input class="form-check-input" type="checkbox" role="switch"
-                        name="auto_reminder_enabled" id="autoReminder"
-                        <?= $s['auto_reminder_enabled'] === '1' ? 'checked' : '' ?>>
-                    <label class="form-check-label fw-bold" for="autoReminder">
-                        Enable Automatic Email Notifications
-                    </label>
-                    <div class="form-text">When enabled, the system sends email notifications for due, overdue, and pull-out status payments.</div>
-                </div>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Due Alert Threshold (days)</label>
-                <div class="input-group">
-                    <input type="number" min="1" class="form-control" name="due_alert_days"
-                        value="<?= htmlspecialchars($s['due_alert_days'] ?? 7) ?>">
-                    <span class="input-group-text">days</span>
-                </div>
-                <div class="form-text">Send ⚠️ DUE notification when payment is due within N days (LGU rule: 7 days).</div>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Reminder Lead Days</label>
-                <div class="input-group">
-                    <input type="number" min="1" class="form-control" name="reminder_lead_days"
-                        value="<?= htmlspecialchars($s['reminder_lead_days']) ?>">
-                    <span class="input-group-text">days</span>
-                </div>
-                <div class="form-text">Days before due date to start sending early reminders.</div>
-            </div>
-            <div class="col-md-6">
-                <label class="form-label">Reminder Frequency</label>
-                <select class="form-select" name="reminder_frequency">
-                    <option value="daily"   <?= $s['reminder_frequency']==='daily'   ? 'selected':'' ?>>Daily</option>
-                    <option value="weekly"  <?= $s['reminder_frequency']==='weekly'  ? 'selected':'' ?>>Weekly</option>
-                    <option value="monthly" <?= $s['reminder_frequency']==='monthly' ? 'selected':'' ?>>Monthly</option>
-                </select>
-                <div class="form-text">How often automatic notifications are sent (requires cron job).</div>
-            </div>
-        </div>
-        <div class="alert alert-light border mt-3" style="font-size:.82rem;border-radius:10px;">
-            <i class="bi bi-terminal me-2"></i>
-            To automate notifications, add this cron job to your server:<br>
-            <code>0 8 * * * php <?= htmlspecialchars(dirname(__DIR__)) ?>/cron/send_reminders.php</code>
-        </div>
-        <div class="d-flex justify-content-end mt-3">
-            <button type="submit" class="btn text-white fw-bold btn-save-reminder px-4">
-                <i class="bi bi-save me-1"></i>Save Notification Settings
-            </button>
-        </div>
-    </form>
-</div>
-
-<!-- ── SUPPORT TICKETS ────────────────────────────────────────────────────── -->
-<div class="section-card" id="section-support">
-    <h5><i class="bi bi-headset text-primary"></i>Support Tickets</h5>
-    <p style="font-size:.84rem;color:#64748b;margin-bottom:1.25rem;">
-        Messages submitted via the <strong>Contact Support</strong> button in the sidebar.
-    </p>
+    <?php elseif ($activeSection === 'lgu'): ?>
+    <!-- ═══════════════════ LGU MONITORING POLICY ═══════════════════ -->
     <?php
-    // Load support tickets
-    $tickets = [];
-    try {
-        $db->query("SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100");
-        $tickets = $db->resultSet() ?: [];
-    } catch (\Throwable $_stEx) {
-        $tickets = [];
-    }
-
-    $statusColors = [
-        'open'        => ['bg' => '#dbeafe', 'color' => '#1d4ed8', 'label' => 'Open'],
-        'in_progress' => ['bg' => '#fef9c3', 'color' => '#a16207', 'label' => 'In Progress'],
-        'resolved'    => ['bg' => '#dcfce7', 'color' => '#166534', 'label' => 'Resolved'],
-        'closed'      => ['bg' => '#f1f5f9', 'color' => '#64748b', 'label' => 'Closed'],
-    ];
-    $categoryLabels = [
-        'general' => 'General Inquiry',
-        'bug'     => '🐛 Bug / Error',
-        'access'  => '🔑 Access Issue',
-        'payment' => '💳 Payment',
-        'record'  => '📄 Record / Data',
-        'other'   => 'Other',
-    ];
+        $niche   = (int)$get('niche_5yr_years');
+        $notify  = (int)$get('annual_notify_years');
+        $warning = (int)$get('annual_warning_years');
+        $overdue = (int)$get('annual_overdue_years');
     ?>
-    <?php if (empty($tickets)): ?>
-    <div style="text-align:center;padding:2.5rem 1rem;color:#94a3b8;">
-        <i class="bi bi-inbox" style="font-size:2.5rem;display:block;margin-bottom:.75rem;"></i>
-        <p style="font-size:.85rem;margin:0;">No support tickets yet.</p>
+    <div class="st-card">
+        <div class="st-card-header">
+            <div>
+                <h3 class="st-card-title"><i class="bi bi-shield-check" style="color:#7c3aed;"></i> LGU Monitoring Policy</h3>
+                <p class="st-card-sub">Controls the thresholds used by <code>lguComputeMonitoring()</code> in Records Management &amp; Payments History.</p>
+            </div>
+            <span class="locked-policy-badge"><i class="bi bi-lock-fill"></i> No Penalty / Interest — Ever (Rule 3)</span>
+        </div>
+        <div class="st-card-body">
+
+            <div class="lgu-preview">
+                <div class="lgu-preview-title"><i class="bi bi-signpost-split-fill"></i> Annual 3-Yr Timeline Preview (Rule 2)</div>
+                <div class="lgu-timeline">
+                    <div class="lgu-step">
+                        <span class="dot lgu-dot-active"></span>
+                        <span class="lbl">🟢 Active</span>
+                        <span class="yr">until due date</span>
+                    </div>
+                    <div class="lgu-arrow"></div>
+                    <div class="lgu-step">
+                        <span class="dot lgu-dot-notif"></span>
+                        <span class="lbl">🟡 Notification</span>
+                        <span class="yr" id="prevNotify">Yr 1</span>
+                    </div>
+                    <div class="lgu-arrow"></div>
+                    <div class="lgu-step">
+                        <span class="dot lgu-dot-warn"></span>
+                        <span class="lbl">🟠 Warning</span>
+                        <span class="yr" id="prevWarning">Yr 2</span>
+                    </div>
+                    <div class="lgu-arrow"></div>
+                    <div class="lgu-step">
+                        <span class="dot lgu-dot-overdue"></span>
+                        <span class="lbl">🔴 Overdue</span>
+                        <span class="yr" id="prevOverdue">Yr 3</span>
+                    </div>
+                    <div class="lgu-arrow"></div>
+                    <div class="lgu-step">
+                        <span class="dot lgu-dot-delinq"></span>
+                        <span class="lbl">🟣 Delinquent</span>
+                        <span class="yr">→ Flag / Review</span>
+                    </div>
+                </div>
+            </div>
+
+            <form method="POST" id="lguForm">
+                <input type="hidden" name="action" value="save_lgu">
+
+                <label class="st-form-label">Rule 1 — Niche 5-Yr (new client's first burial)</label>
+                <div class="st-field">
+                    <div class="input-group" style="max-width:260px;">
+                        <input type="number" min="1" max="20" class="form-control" name="niche_5yr_years" value="<?= $niche ?>">
+                        <span class="input-group-text">years from burial date</span>
+                    </div>
+                    <div class="st-form-hint">Zero confirmed payments by this mark → record becomes Delinquent (Flag/Review).</div>
+                </div>
+
+                <hr style="border-color:#f1f5f9;margin:1.2rem 0;">
+
+                <label class="st-form-label">Rule 2 — Annual 3-Yr (new burial on a fully-paid Rule-1 record)</label>
+                <div class="st-row-3">
+                    <div class="st-field mb-0">
+                        <label class="st-form-label" style="text-transform:none;font-size:.74rem;">🟡 Notification threshold</label>
+                        <div class="input-group">
+                            <input type="number" min="1" max="10" class="form-control lgu-year-input" id="notifyInput" name="annual_notify_years" value="<?= $notify ?>">
+                            <span class="input-group-text">yr(s)</span>
+                        </div>
+                    </div>
+                    <div class="st-field mb-0">
+                        <label class="st-form-label" style="text-transform:none;font-size:.74rem;">🟠 Warning threshold</label>
+                        <div class="input-group">
+                            <input type="number" min="1" max="10" class="form-control lgu-year-input" id="warningInput" name="annual_warning_years" value="<?= $warning ?>">
+                            <span class="input-group-text">yr(s)</span>
+                        </div>
+                    </div>
+                    <div class="st-field mb-0">
+                        <label class="st-form-label" style="text-transform:none;font-size:.74rem;">🔴 Overdue threshold</label>
+                        <div class="input-group">
+                            <input type="number" min="1" max="10" class="form-control lgu-year-input" id="overdueInput" name="annual_overdue_years" value="<?= $overdue ?>">
+                            <span class="input-group-text">yr(s)</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="st-form-hint" id="lguValidationMsg" style="margin-bottom:1rem;">
+                    Must increase in order: Notification &lt; Warning &lt; Overdue. Past the Overdue threshold → 🟣 Delinquent.
+                </div>
+
+                <div class="st-switch-row" style="opacity:.7;">
+                    <div>
+                        <div class="st-switch-label">No Penalty / Interest Policy</div>
+                        <div class="st-switch-desc">Rule 3 — always enforced. No fees are ever added regardless of how long a balance is unpaid.</div>
+                    </div>
+                    <label class="st-switch">
+                        <input type="checkbox" checked disabled>
+                        <span class="st-switch-slider"></span>
+                    </label>
+                </div>
+            </form>
+        </div>
+        <div class="st-footer-actions">
+            <button type="button" class="st-btn st-btn-outline" onclick="submitReset('lgu')">
+                <i class="bi bi-arrow-counterclockwise"></i> Reset to Default (5 / 1 / 2 / 3)
+            </button>
+            <button type="submit" form="lguForm" class="st-btn st-btn-primary"><i class="bi bi-check-lg"></i> Save LGU Policy</button>
+        </div>
     </div>
-    <?php else: ?>
-    <div style="overflow-x:auto;">
-    <table style="width:100%;border-collapse:collapse;font-size:.82rem;">
-        <thead>
-            <tr style="border-bottom:2px solid #f1f5f9;text-align:left;">
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">#</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">From</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">Category</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;">Subject / Message</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">Status</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">Date</th>
-                <th style="padding:.55rem .8rem;color:#64748b;font-weight:700;white-space:nowrap;">Action</th>
-            </tr>
-        </thead>
-        <tbody>
-        <?php foreach ($tickets as $tk):
-            $st = $statusColors[$tk['status']] ?? $statusColors['open'];
-            $cat = $categoryLabels[$tk['category']] ?? ucfirst($tk['category']);
-        ?>
-            <tr style="border-bottom:1px solid #f8fafc;vertical-align:top;" id="stRow<?= (int)$tk['id'] ?>">
-                <td style="padding:.6rem .8rem;color:#94a3b8;">#<?= (int)$tk['id'] ?></td>
-                <td style="padding:.6rem .8rem;white-space:nowrap;">
-                    <span style="font-weight:600;color:#1e293b;"><?= htmlspecialchars($tk['sender_name']) ?></span>
-                </td>
-                <td style="padding:.6rem .8rem;white-space:nowrap;color:#475569;"><?= htmlspecialchars($cat) ?></td>
-                <td style="padding:.6rem .8rem;">
-                    <div style="font-weight:600;color:#1e293b;margin-bottom:2px;"><?= htmlspecialchars($tk['subject']) ?></div>
-                    <div style="color:#64748b;font-size:.78rem;line-height:1.4;max-width:340px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;"><?= htmlspecialchars($tk['message']) ?></div>
-                </td>
-                <td style="padding:.6rem .8rem;">
-                    <span style="background:<?= $st['bg'] ?>;color:<?= $st['color'] ?>;border-radius:20px;padding:2px 10px;font-size:.72rem;font-weight:700;white-space:nowrap;">
-                        <?= $st['label'] ?>
+
+    <?php elseif ($activeSection === 'payment_types'): ?>
+    <!-- ═══════════════════ PAYMENT PARTICULARS ═══════════════════ -->
+    <?php $currentTypes = getSettingList('payment_types', ['New Niche','Maintenance Fee','Exhume']); ?>
+    <form method="POST" id="ptForm">
+        <input type="hidden" name="action" value="save_payment_types">
+        <input type="hidden" name="payment_types" id="ptHidden" value="<?= htmlspecialchars(implode(',', $currentTypes)) ?>">
+        <div class="st-card">
+            <div class="st-card-header">
+                <div>
+                    <h3 class="st-card-title"><i class="bi bi-tags-fill" style="color:#059669;"></i> Payment Particulars</h3>
+                    <p class="st-card-sub">The particulars used across Add Payment, filters, and record summaries (e.g. New Niche, Maintenance Fee, Exhume).</p>
+                </div>
+            </div>
+            <div class="st-card-body">
+                <label class="st-form-label">Particulars</label>
+                <div class="tag-editor" id="tagEditor">
+                    <?php foreach ($currentTypes as $t): ?>
+                    <span class="tag-chip" data-value="<?= htmlspecialchars($t) ?>">
+                        <?= htmlspecialchars($t) ?>
+                        <button type="button" onclick="removeTag(this)">&times;</button>
                     </span>
-                </td>
-                <td style="padding:.6rem .8rem;white-space:nowrap;color:#64748b;">
-                    <?= date('M j, Y', strtotime($tk['created_at'])) ?><br>
-                    <span style="font-size:.72rem;"><?= date('g:i A', strtotime($tk['created_at'])) ?></span>
-                </td>
-                <td style="padding:.6rem .8rem;">
-                    <select onchange="stUpdateStatus(<?= (int)$tk['id'] ?>, this.value, this)"
-                        style="border-radius:7px;border:1.5px solid #e2e8f0;font-size:.75rem;padding:3px 8px;color:#1e293b;background:#fff;cursor:pointer;font-family:inherit;">
-                        <option value="open"        <?= $tk['status']==='open'        ? 'selected':'' ?>>Open</option>
-                        <option value="in_progress" <?= $tk['status']==='in_progress' ? 'selected':'' ?>>In Progress</option>
-                        <option value="resolved"    <?= $tk['status']==='resolved'    ? 'selected':'' ?>>Resolved</option>
-                        <option value="closed"      <?= $tk['status']==='closed'      ? 'selected':'' ?>>Closed</option>
-                    </select>
-                </td>
-            </tr>
-        <?php endforeach; ?>
-        </tbody>
-    </table>
-    </div>
+                    <?php endforeach; ?>
+                    <input type="text" class="tag-add-input" id="tagInput" placeholder="Type a particular and press Enter…">
+                </div>
+                <div class="st-form-hint">Press <strong>Enter</strong> or <strong>,</strong> to add a particular. At least one is required.</div>
+            </div>
+            <div class="st-footer-actions">
+                <button type="button" class="st-btn st-btn-outline" onclick="submitReset('payment_types')">
+                    <i class="bi bi-arrow-counterclockwise"></i> Reset to Default
+                </button>
+                <button type="submit" class="st-btn st-btn-primary"><i class="bi bi-check-lg"></i> Save Particulars</button>
+            </div>
+        </div>
+    </form>
+
+    <?php elseif ($activeSection === 'email'): ?>
+    <!-- ═══════════════════ EMAIL & REMINDERS ═══════════════════ -->
+    <form method="POST">
+        <input type="hidden" name="action" value="save_email">
+        <div class="st-card">
+            <div class="st-card-header">
+                <div>
+                    <h3 class="st-card-title"><i class="bi bi-envelope-fill" style="color:#d97706;"></i> Email &amp; Reminders</h3>
+                    <p class="st-card-sub">Controls the "Send Reminder" emails triggered from Records Management &amp; Payments History.</p>
+                </div>
+            </div>
+            <div class="st-card-body">
+                <div class="st-switch-row">
+                    <div>
+                        <div class="st-switch-label">Enable Email Reminders</div>
+                        <div class="st-switch-desc">When off, reminders are still logged but no email is sent — use Print Notice instead.</div>
+                    </div>
+                    <label class="st-switch">
+                        <input type="checkbox" name="enable_email_reminders" <?= $get('enable_email_reminders')==='1'?'checked':'' ?>>
+                        <span class="st-switch-slider"></span>
+                    </label>
+                </div>
+
+                <div class="st-field" style="margin-top:1.1rem;">
+                    <label class="st-form-label">"From" Display Name</label>
+                    <input type="text" class="form-control" name="reminder_from_name" value="<?= htmlspecialchars($get('reminder_from_name')) ?>" placeholder="Cemetery Records Office">
+                </div>
+
+                <div class="st-field">
+                    <label class="st-form-label">🟡 Notification (Yr 1) Subject</label>
+                    <input type="text" class="form-control" name="reminder_notification_subject" value="<?= htmlspecialchars($get('reminder_notification_subject')) ?>">
+                </div>
+                <div class="st-field">
+                    <label class="st-form-label">🟠 Warning (Yr 2) Subject</label>
+                    <input type="text" class="form-control" name="reminder_warning_subject" value="<?= htmlspecialchars($get('reminder_warning_subject')) ?>">
+                </div>
+                <div class="st-field">
+                    <label class="st-form-label">🔴 Overdue (Yr 3) Subject</label>
+                    <input type="text" class="form-control" name="reminder_overdue_subject" value="<?= htmlspecialchars($get('reminder_overdue_subject')) ?>">
+                </div>
+                <div class="st-form-hint" style="margin-bottom:1rem;">Use <code>{record_code}</code> as a placeholder — it is replaced automatically when the email is sent.</div>
+
+                <div class="st-field mb-0">
+                    <label class="st-form-label">Email Signature</label>
+                    <textarea class="form-control" name="reminder_signature" rows="3" placeholder="Thank you,&#10;Cemetery Records Office"><?= htmlspecialchars($get('reminder_signature')) ?></textarea>
+                    <div class="st-form-hint">Appended to the bottom of every reminder email, above the copyright line.</div>
+                </div>
+            </div>
+            <div class="st-footer-actions">
+                <button type="button" class="st-btn st-btn-outline" onclick="submitReset('email')">
+                    <i class="bi bi-arrow-counterclockwise"></i> Reset to Default
+                </button>
+                <button type="submit" class="st-btn st-btn-primary"><i class="bi bi-check-lg"></i> Save Email Settings</button>
+            </div>
+        </div>
+    </form>
+
+    <?php elseif ($activeSection === 'display'): ?>
+    <!-- ═══════════════════ DISPLAY ═══════════════════ -->
+    <form method="POST">
+        <input type="hidden" name="action" value="save_display">
+        <div class="st-card">
+            <div class="st-card-header">
+                <div>
+                    <h3 class="st-card-title"><i class="bi bi-layout-text-window" style="color:#0891b2;"></i> Display</h3>
+                    <p class="st-card-sub">Controls table pagination in Records Management.</p>
+                </div>
+            </div>
+            <div class="st-card-body">
+                <div class="st-field">
+                    <label class="st-form-label">Records Per Page</label>
+                    <input type="number" min="5" max="200" class="form-control" style="max-width:180px;" name="records_per_page" value="<?= (int)$get('records_per_page') ?>">
+                    <div class="st-form-hint">Applies to the Records Management table pagination.</div>
+                </div>
+            </div>
+            <div class="st-footer-actions">
+                <button type="button" class="st-btn st-btn-outline" onclick="submitReset('display')">
+                    <i class="bi bi-arrow-counterclockwise"></i> Reset to Default
+                </button>
+                <button type="submit" class="st-btn st-btn-primary"><i class="bi bi-check-lg"></i> Save Display Settings</button>
+            </div>
+        </div>
+    </form>
     <?php endif; ?>
-</div>
+
+    </div><!-- /st-content -->
+</div><!-- /st-layout -->
 
 </div><!-- /container -->
+</div><!-- /st-page -->
+
+<!-- Hidden reset form -->
+<form method="POST" id="resetForm" style="display:none;">
+    <input type="hidden" name="action" value="reset_section">
+    <input type="hidden" name="section" id="resetSection" value="">
+</form>
 
 <script>
-/* Support Ticket — inline status update */
-function stUpdateStatus(id, newStatus, selectEl) {
-    selectEl.disabled = true;
-    var formData = new FormData();
-    formData.append('section',   'st_update_status');
-    formData.append('ticket_id', id);
-    formData.append('status',    newStatus);
-    fetch(window.location.pathname, { method: 'POST', body: formData, credentials: 'same-origin' })
-        .then(function(r) { return r.json(); })
-        .then(function(d) {
-            selectEl.disabled = false;
-            if (!d.success) { alert('Could not update status.'); }
-        })
-        .catch(function() { selectEl.disabled = false; alert('Network error.'); });
+function submitReset(section) {
+    if (!confirm('Reset "' + section.replace('_',' ') + '" settings back to their default values?')) return;
+    document.getElementById('resetSection').value = section;
+    document.getElementById('resetForm').submit();
 }
-</script>
-<script>
-document.querySelectorAll('.nav-tab').forEach(tab => {
-    tab.addEventListener('click', function(e) {
+
+// ── LGU live preview ─────────────────────────────────────────────────
+function updateLguPreview() {
+    const n = document.getElementById('notifyInput');
+    const w = document.getElementById('warningInput');
+    const o = document.getElementById('overdueInput');
+    if (!n || !w || !o) return;
+    document.getElementById('prevNotify').textContent  = 'Yr ' + (n.value || '1');
+    document.getElementById('prevWarning').textContent = 'Yr ' + (w.value || '2');
+    document.getElementById('prevOverdue').textContent = 'Yr ' + (o.value || '3');
+
+    const msg = document.getElementById('lguValidationMsg');
+    const nv = parseInt(n.value, 10), wv = parseInt(w.value, 10), ov = parseInt(o.value, 10);
+    if (nv < wv && wv < ov) {
+        msg.style.color = '#94a3b8';
+        msg.innerHTML = 'Must increase in order: Notification &lt; Warning &lt; Overdue. Past the Overdue threshold → 🟣 Delinquent.';
+    } else {
+        msg.style.color = '#dc2626';
+        msg.innerHTML = '⚠️ Invalid order — Notification must be less than Warning, which must be less than Overdue.';
+    }
+}
+['notifyInput','warningInput','overdueInput'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateLguPreview);
+});
+updateLguPreview();
+
+document.getElementById('lguForm')?.addEventListener('submit', function (e) {
+    const nv = parseInt(document.getElementById('notifyInput').value, 10);
+    const wv = parseInt(document.getElementById('warningInput').value, 10);
+    const ov = parseInt(document.getElementById('overdueInput').value, 10);
+    if (!(nv < wv && wv < ov)) {
         e.preventDefault();
-        const sectionId = 'section-' + this.dataset.section;
-        document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
-        document.querySelectorAll('.section-card').forEach(s => s.classList.remove('active'));
-        this.classList.add('active');
-        document.getElementById(sectionId)?.classList.add('active');
+        alert('Years must increase: Notification < Warning < Overdue.');
+    }
+});
+
+// ── Payment particulars tag editor ──────────────────────────────────
+function syncTagsToHidden() {
+    const chips = document.querySelectorAll('#tagEditor .tag-chip');
+    const values = Array.from(chips).map(c => c.dataset.value);
+    document.getElementById('ptHidden').value = values.join(',');
+}
+
+function removeTag(btn) {
+    const chip = btn.closest('.tag-chip');
+    const editor = document.getElementById('tagEditor');
+    if (editor.querySelectorAll('.tag-chip').length <= 1) {
+        alert('You must keep at least one payment particular.');
+        return;
+    }
+    chip.remove();
+    syncTagsToHidden();
+}
+
+function addTag(value) {
+    value = value.trim();
+    if (!value) return;
+    const editor = document.getElementById('tagEditor');
+    const existing = Array.from(editor.querySelectorAll('.tag-chip')).map(c => c.dataset.value.toLowerCase());
+    if (existing.includes(value.toLowerCase())) return;
+
+    const chip = document.createElement('span');
+    chip.className = 'tag-chip';
+    chip.dataset.value = value;
+    chip.innerHTML = value.replace(/</g,'&lt;').replace(/>/g,'&gt;') +
+        ' <button type="button" onclick="removeTag(this)">&times;</button>';
+
+    const input = document.getElementById('tagInput');
+    editor.insertBefore(chip, input);
+    input.value = '';
+    syncTagsToHidden();
+}
+
+const tagInput = document.getElementById('tagInput');
+if (tagInput) {
+    tagInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ',') {
+            e.preventDefault();
+            addTag(this.value.replace(/,/g, ''));
+        } else if (e.key === 'Backspace' && this.value === '') {
+            const chips = document.querySelectorAll('#tagEditor .tag-chip');
+            if (chips.length > 1) removeTag(chips[chips.length - 1].querySelector('button'));
+        }
     });
+    document.getElementById('tagEditor')?.addEventListener('click', () => tagInput.focus());
+}
+
+document.getElementById('ptForm')?.addEventListener('submit', function () {
+    syncTagsToHidden();
 });
 </script>
 

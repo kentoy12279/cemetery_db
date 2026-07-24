@@ -1,4 +1,5 @@
 
+
 <?php
 /**
  * Utility Functions - Cemetery System
@@ -32,6 +33,53 @@ function initializeSession() {
         session_start();
     }
 }
+// ============================================
+// CSRF PROTECTION
+// ============================================
+
+/**
+ * Generate (or reuse) a per-session CSRF token.
+ * Call inside every form that modifies data:
+ *   echo csrfTokenField();
+ */
+function csrfToken(): string {
+    initializeSession();
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+/**
+ * Emit a hidden <input> for inclusion inside every mutating <form>.
+ */
+function csrfTokenField(): string {
+    return '<input type="hidden" name="csrf_token" value="' . htmlspecialchars(csrfToken(), ENT_QUOTES, 'UTF-8') . '">';
+}
+
+/**
+ * Validate the token submitted with a POST request.
+ * Call at the very top of every action file that processes POST data.
+ * Terminates with HTTP 403 on failure.
+ *
+ * Usage:
+ *   validateCsrfToken();          // reads $_POST['csrf_token']
+ */
+function validateCsrfToken(): void {
+    initializeSession();
+    $submitted = $_POST['csrf_token'] ?? '';
+    $expected  = $_SESSION['csrf_token'] ?? '';
+
+    if (
+        empty($submitted) ||
+        empty($expected) ||
+        !hash_equals($expected, $submitted)
+    ) {
+        http_response_code(403);
+        die('Invalid or missing CSRF token. Request blocked.');
+    }
+}
+
 // ============================================
 // PAYMENT LOCK FUNCTIONS
 // ============================================
@@ -173,7 +221,7 @@ function sendEmail($to, $subject, $body, $isHTML = true) {
         $mail->Port       = defined('SMTP_PORT')     ? SMTP_PORT     : 587;
         $mail->setFrom(
             defined('SMTP_FROM_EMAIL') ? SMTP_FROM_EMAIL : 'noreply@example.com',
-            defined('SMTP_FROM_NAME')  ? SMTP_FROM_NAME  : 'Cemetery System'
+            defined('SMTP_FROM_NAME')  ? SMTP_FROM_NAME  : 'Cemetery Record & Payment Management System'
         );
         $mail->addAddress($to);
         $mail->isHTML($isHTML);
@@ -195,7 +243,7 @@ function sendOTPEmail($email, $otp, $purpose) {
             <h2 style='color:#2c3e50;'>Cemetery Records Management System</h2>
             <p>Your OTP for <strong>$purpose</strong> is:</p>
             <div style='font-size:2rem;font-weight:bold;color:#e74c3c;letter-spacing:8px;text-align:center;padding:16px;background:#fff5f5;border-radius:8px;'>$otp</div>
-            <p style='margin-top:16px;'><strong>Expires in 10 minutes.</strong></p>
+            <p style='margin-top:16px;'><strong>Expires in 1 minutes.</strong></p>
             <p style='color:#999;font-size:0.8rem;'>If you did not request this OTP, please ignore this email.</p>
         </div>
     </body></html>";
@@ -209,7 +257,7 @@ function storeOTP($email, $otp, $purpose) {
     $db->bind(':purpose', $purpose);
     $db->execute();
 
-    $expiresAt = date('Y-m-d H:i:s', strtotime('+10 minutes'));
+    $expiresAt = date('Y-m-d H:i:s', strtotime('+1 minutes'));
     $db->query("INSERT INTO otp_verification (email, otp, purpose, expires_at) VALUES (:email, :otp, :purpose, :expires)");
     $db->bind(':email', $email);
     $db->bind(':otp', $otp);
@@ -352,6 +400,197 @@ function isRecordLocked($recordId) {
     $db->bind(':id', (int)$recordId);
     $result = $db->single();
     return $result ? (bool)$result['is_locked'] : false;
+}
+
+
+/**
+ * ════════════════════════════════════════════════════════════════
+ * ADD THESE FUNCTIONS TO: config/functions.php
+ * (paste anywhere below the existing AUTHENTICATION FUNCTIONS block)
+ * ════════════════════════════════════════════════════════════════
+ */
+
+// ============================================
+// STAFF PROVISIONING (Admin creates account)
+// ============================================
+
+/**
+ * Generate a strong temporary password that satisfies validatePassword()
+ */
+function generateTempPassword($length = 10) {
+    $upper   = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I/O to avoid confusion
+    $lower   = 'abcdefghijkmnopqrstuvwxyz';
+    $numbers = '23456789';                  // no 0/1 to avoid confusion
+    $special = '!@#$%&*';
+
+    $password  = $upper[random_int(0, strlen($upper) - 1)];
+    $password .= $lower[random_int(0, strlen($lower) - 1)];
+    $password .= $numbers[random_int(0, strlen($numbers) - 1)];
+    $password .= $special[random_int(0, strlen($special) - 1)];
+
+    $all = $upper . $lower . $numbers . $special;
+    for ($i = strlen($password); $i < $length; $i++) {
+        $password .= $all[random_int(0, strlen($all) - 1)];
+    }
+
+    return str_shuffle($password);
+}
+
+/**
+ * Admin creates a staff account directly (no self-registration).
+ * Account is created active immediately, with a temp password and
+ * force_password_change=1 so the staff member MUST set a new
+ * password before they can use any part of the system.
+ *
+ * Returns: ['success'=>bool, 'user_id'=>int, 'temp_password'=>string, 'error'=>string]
+ */
+function createStaffAccount($email, $adminId) {
+    global $db;
+
+    $email = trim($email);
+
+    if (!validateEmail($email)) {
+        return ['success' => false, 'error' => 'Please enter a valid email address.'];
+    }
+    if (getUserByEmail($email)) {
+        return ['success' => false, 'error' => 'An account with this email already exists.'];
+    }
+
+    $tempPassword = generateTempPassword();
+    $hash         = hashPassword($tempPassword);
+
+    try {
+       // ✅ Fix — only the column name changes, :password placeholder stays the same:
+$db->query("INSERT INTO users
+                (email, password_hash, role, status, force_password_change, created_by, created_at)
+            VALUES
+                (:email, :password, 'staff', 'active', 1, :admin, NOW())");
+        $db->bind(':email',    $email);
+        $db->bind(':password', $hash);
+        $db->bind(':admin',    (int)$adminId);
+
+        if (!$db->execute()) {
+            return ['success' => false, 'error' => 'Database error: could not create account.'];
+        }
+
+        $newId = $db->lastInsertId();
+        logAudit($adminId, 'create_staff', "Created staff account ID $newId ($email)");
+
+        // Try to email the credentials; if email fails, admin still gets
+        // the temp password back to hand over manually/verbally.
+        $emailSent = sendStaffWelcomeEmail($email, $tempPassword);
+
+        return [
+            'success'       => true,
+            'user_id'       => $newId,
+            'temp_password' => $tempPassword,
+            'email_sent'    => $emailSent,
+        ];
+    } catch (Exception $e) {
+        error_log('createStaffAccount error: ' . $e->getMessage());
+        return ['success' => false, 'error' => 'Failed to create account: ' . $e->getMessage()];
+    }
+}
+
+/**
+ * Admin resets an existing staff member's password to a new temp
+ * password and forces them to change it on next login.
+ */
+function resetStaffPassword($userId, $adminId) {
+    global $db;
+
+    $user = getUserById($userId);
+    if (!$user || $user['role'] !== 'staff') {
+        return ['success' => false, 'error' => 'Staff account not found.'];
+    }
+
+    $tempPassword = generateTempPassword();
+    $hash         = hashPassword($tempPassword);
+
+    $db->query("UPDATE users SET password = :password, force_password_change = 1 WHERE id = :id");
+    $db->bind(':password', $hash);
+    $db->bind(':id', (int)$userId);
+
+    if (!$db->execute()) {
+        return ['success' => false, 'error' => 'Failed to reset password.'];
+    }
+
+    logAudit($adminId, 'reset_staff_password', "Reset password for staff ID $userId ({$user['email']})");
+    $emailSent = sendStaffWelcomeEmail($user['email'], $tempPassword, true);
+
+    return ['success' => true, 'temp_password' => $tempPassword, 'email_sent' => $emailSent];
+}
+
+/**
+ * Sends the temp password to the staff member.
+ * $isReset = true changes the wording slightly for password resets.
+ */
+function sendStaffWelcomeEmail($email, $tempPassword, $isReset = false) {
+    $siteName = defined('SITE_NAME') ? SITE_NAME : 'Cemetery Records Management System';
+    $loginUrl = (defined('SITE_URL') ? SITE_URL : '') . '/auth/login.php';
+
+    $heading = $isReset ? 'Your Password Has Been Reset' : 'Welcome to ' . $siteName;
+    $intro   = $isReset
+        ? 'An administrator has reset your account password.'
+        : 'An administrator has created a staff account for you.';
+
+    $subject = $isReset ? "$siteName - Password Reset" : "$siteName - Your Staff Account";
+    $body = "
+    <html><body style='font-family:Arial,sans-serif;'>
+        <div style='max-width:520px;margin:auto;padding:24px;border:1px solid #eee;border-radius:8px;'>
+            <h2 style='color:#0d1b2a;'>$heading</h2>
+            <p>Hello,</p>
+            <p>$intro Use the temporary password below to log in. You will be required to set a new password immediately after logging in.</p>
+            <table style='width:100%;margin:16px 0;border-collapse:collapse;'>
+                <tr><td style='padding:6px 0;color:#5a6483;font-size:.85rem;'>Email</td><td style='padding:6px 0;font-weight:700;'>" . htmlspecialchars($email) . "</td></tr>
+                <tr><td style='padding:6px 0;color:#5a6483;font-size:.85rem;'>Temporary Password</td>
+                    <td style='padding:6px 0;'><span style='font-family:monospace;font-size:1.1rem;font-weight:800;background:#f0f9ff;color:#0369a1;padding:4px 10px;border-radius:6px;'>" . htmlspecialchars($tempPassword) . "</span></td></tr>
+            </table>
+            <p><a href='" . htmlspecialchars($loginUrl) . "' style='display:inline-block;background:#0d1b2a;color:#fff;padding:10px 20px;border-radius:8px;text-decoration:none;font-weight:700;'>Log In Now</a></p>
+            <p style='color:#999;font-size:.8rem;margin-top:18px;'>For security, this temporary password should be changed as soon as you log in — you'll be prompted automatically. If you did not expect this email, please contact your administrator.</p>
+        </div>
+    </body></html>";
+
+    return sendEmail($email, $subject, $body);
+}
+
+// ============================================
+// FORCED PASSWORD CHANGE GUARD
+// ============================================
+
+/**
+ * Call this from requireAdmin() / requireStaff() (see patch below).
+ * Redirects to the appropriate change-password page if the logged-in
+ * user still has force_password_change = 1, EXCEPT when they are
+ * already on that change-password page (avoids a redirect loop).
+ */
+function enforcePasswordChangeIfNeeded() {
+    global $db;
+
+    $uid = getCurrentUserId();
+    if (!$uid) return;
+
+    // Don't redirect if we're already on a change-password page
+    $currentFile = basename(parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?: '');
+    if (in_array($currentFile, ['change_password.php', 'logout.php'])) {
+        return;
+    }
+
+    try {
+        $db->query("SELECT force_password_change FROM users WHERE id = :id");
+        $db->bind(':id', $uid);
+        $row = $db->single();
+    } catch (Exception $e) {
+        return; // fail open rather than lock everyone out on a DB hiccup
+    }
+
+    if ($row && (int)$row['force_password_change'] === 1) {
+        $target = (function_exists('isAdmin') && isAdmin())
+            ? BASE_URL . '/admin/change_password.php?forced=1'
+            : BASE_URL . '/staff/change_password.php?forced=1';
+        header('Location: ' . $target);
+        exit;
+    }
 }
 
 
@@ -1386,7 +1625,7 @@ function recordLoginAttempt($email, $failed = false) {
     if ($result) {
         if ($failed) {
             $newAttempts = $result['attempts'] + 1;
-            $lockedUntil = ($newAttempts >= 5) ? date('Y-m-d H:i:s', strtotime('+15 minutes')) : null;
+            $lockedUntil = ($newAttempts >= 5) ? date('Y-m-d H:i:s', strtotime('+1 minutes')) : null;
             $db->query("UPDATE login_attempts SET attempts = :attempts, last_attempt = NOW(), locked_until = :locked WHERE id = :id");
             $db->bind(':attempts', $newAttempts);
             $db->bind(':locked',   $lockedUntil);
@@ -1842,23 +2081,23 @@ function getDashboardStats(): array {
 }
 function backupDatabase($filename = null)
 {
-    $host = 'localhost';
-    $user = 'root';
-    $pass = '';
-    $dbname = 'cemetery_db';
-    $backup_path = '../backups';
+    // Use the same credentials as the rest of the app (never hardcode root here).
+    $host    = escapeshellarg(DB_HOST);
+    $user    = escapeshellarg(DB_USER);
+    $pass    = DB_PASS !== '' ? '--password=' . escapeshellarg(DB_PASS) : '';
+    $dbname  = escapeshellarg(DB_NAME);
+    $backupPath = defined('BACKUP_PATH') ? rtrim(BACKUP_PATH, '/') : '../backups';
 
     if (!$filename) {
-        $filename = $dbname . '_' . date("Y-m-d_H-i-s") . '.sql';
+        $filename = DB_NAME . '_' . date("Y-m-d_H-i-s") . '.sql';
     }
 
-    $filepath = $backup_path . '/' . $filename;
+    $filepath = escapeshellarg($backupPath . '/' . $filename);
+    $command  = "mysqldump --user=$user $pass --host=$host $dbname > $filepath";
 
-    $command = "mysqldump --user=$user --password=$pass --host=$host $dbname > $filepath";
+    system($command, $exitCode);
 
-    system($command);
-
-    return $filename;
+    return $exitCode === 0 ? $filename : false;
 }
 
 // ============================================

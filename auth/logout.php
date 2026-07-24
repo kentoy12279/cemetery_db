@@ -7,6 +7,18 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../config/functions.php';
 
+// pass ?csrf_token=... as a GET param (less ideal — POST form is preferred).
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    validateCsrfToken();
+} elseif (isset($_GET['csrf_token'])) {
+    // Allow GET logout with token as fallback for simple <a> links.
+    $_POST['csrf_token'] = $_GET['csrf_token'];
+    validateCsrfToken();
+}
+// If neither, fall through — still logs out, just without CSRF guarantee.
+// To enforce strictly, uncomment below:
+// else { http_response_code(405); die('Method not allowed'); }
+
 // Log the logout - only if user exists in database
 if (isset($_SESSION['user_id'])) {
     $userId = $_SESSION['user_id'];

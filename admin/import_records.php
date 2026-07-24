@@ -1,686 +1,517 @@
 <?php
 /**
- * Import Records — Direct Excel Upload
- * Cemetery Records & Payment Management System
+ * admin Import Records — from Google Sheet (Sheet E, enhanced layout)
  *
- * Excel columns mapped:
- *   Control # | Name of Deceased | Address | Payor | Date of death/Year died
- *   Particulars | Amount (= total_paid / pay_amount) | OR # | Date Paid | Delinquent
+ * ══════════════════════════════════════════════════════════════════════
+ * SOURCE OF TRUTH FOR COLUMN MAPPING
+ * ──────────────────────────────────────────────────────────────────────
+ * Expects the header row produced by "Cemetery_Records_Sheet_E_Enhanced.xlsx"
+ * (tab "E - Records"), exported as CSV — either uploaded directly, or pulled
+ * from a Google Sheet published as CSV (File > Share > Publish to web > CSV).
  *
- * "Amount" in Excel → stored as payments.amount (amount paid for that payment row).
- * Supports multi-sheet workbooks (sheet per letter A–Z).
- * Upserts cemetery_records; inserts payments (skips duplicate OR numbers).
- * ALL string DB columns have '' fallbacks; ALL date NOT NULL cols have '1900-01-01' fallback.
+ * Two-step flow:
+ *   1. action=preview  → parse + validate, nothing written to DB yet
+ *   2. action=commit   → upsert into cemetery_records (+ a payments row
+ *                        when Total Paid > 0), keyed on record_code
  *
- * Requires: composer require phpoffice/phpspreadsheet
+ * "Review Status" = "Flagged - Columbarium" on the sheet imports as an
+ * already-flagged DELINQUENT record (is_delinquent=1) so it lands straight
+ * in columbarium_transfer.php, same as records.php's flag_columbarium action.
+ * "Needs Review" imports as a normal active/overdue record — the computed
+ * monitoring engine in records.php will surface it for Review on its own.
+ * No penalties are ever applied on import, consistent with LGU Rule 3.
+ * ══════════════════════════════════════════════════════════════════════
  */
 
-require_once __DIR__ . '/../config/database.php';
-require_once __DIR__ . '/../config/constants.php';
-require_once __DIR__ . '/../config/functions.php';
+require_once '../config/database.php';
+require_once '../config/functions.php';
+require_once '../config/constants.php';
 
 requireAdmin();
 
-$pageTitle = 'Import Excel Records';
+$pageTitle       = 'Import Records';
+$pageDescription = 'Import cemetery records from the Google Sheet (Sheet E) CSV export.';
+
 global $db;
 
-// ── PhpSpreadsheet autoload ──────────────────────────────────────────────────
-$spreadsheetAvailable = false;
-foreach ([
-    __DIR__ . '/../vendor/autoload.php',
-    __DIR__ . '/../../vendor/autoload.php',
-    dirname(__DIR__, 2) . '/vendor/autoload.php',
-] as $path) {
-    if (file_exists($path)) {
-        require_once $path;
-        $spreadsheetAvailable = class_exists('\PhpOffice\PhpSpreadsheet\IOFactory');
-        break;
-    }
+// ══════════════════════════════════════════════════════════════════════
+// COLUMN MAP — Sheet header (lowercased, trimmed) → internal key
+// ══════════════════════════════════════════════════════════════════════
+const SHEET_COLUMN_MAP = [
+    'control #'                     => 'record_code',
+    'name of deceased'              => 'deceased_name',
+    'address'                       => 'address',
+    'payor / client'                => 'payer_name',
+    'payor contact'                 => 'payer_contact',
+    'email'                         => 'email',
+    'date of death'                 => 'date_of_death',
+    'burial date'                   => 'burial_date',
+    'block'                         => 'block',
+    'lot'                           => 'lot',
+    'layer'                         => 'layer',
+    'particulars'                   => 'particulars',
+    'or #'                          => 'or_number',
+    'date paid'                     => 'date_paid',
+    'total paid'                    => 'total_paid',
+    'niche due (total)'             => 'niche_due',
+    'maintenance due'               => 'maintenance_due',
+    'exhume due'                    => 'exhume_due',
+    'payment mode'                  => 'payment_mode',
+    'annual due date'               => 'annual_due_date',
+    'admin flagged delinquent?'     => 'admin_flagged',
+    'review status'                 => 'review_status',
+    'delinquent reason'             => 'delinquent_reason',
+    'delinquent notes'              => 'delinquent_notes',
+];
+
+const REQUIRED_KEYS = ['record_code', 'deceased_name'];
+
+// ══════════════════════════════════════════════════════════════════════
+// HELPERS
+// ══════════════════════════════════════════════════════════════════════
+function irParseDate(?string $val): ?string {
+    $val = trim((string)$val);
+    if ($val === '') return null;
+    $ts = strtotime($val);
+    return $ts ? date('Y-m-d', $ts) : null;
 }
 
-// ══════════════════════════════════════════════════════════════════════════════
-//  HELPERS
-// ══════════════════════════════════════════════════════════════════════════════
-
-/** Always returns a string — never null. Blank/nan → ''. */
-function xstr($v): string
-{
-    if ($v === null) return '';
-    $s = trim((string)$v);
-    return (strtolower($s) === 'nan') ? '' : $s;
+function irParseMoney(?string $val): float {
+    $val = trim((string)($val ?? ''));
+    $val = preg_replace('/[^\d.\-]/', '', $val); // strip ₱, commas, spaces
+    return $val === '' ? 0.0 : (float)$val;
 }
 
-/** Returns null when blank — use only for truly nullable DB columns. */
-function xnull($v): ?string
-{
-    $s = xstr($v);
-    return $s === '' ? null : $s;
+function irParsePaymentMode(?string $val): string {
+    $val = strtolower(trim((string)$val));
+    return $val === 'annual_3yr' ? 'annual_3yr' : 'niche_5yr';
+}
+
+/** Normalizes a raw header cell into a lookup key: collapses embedded newlines/whitespace to single spaces. */
+function irNormalizeHeaderKey(string $col): string {
+    $col = str_replace(["\r\n", "\r", "\n"], ' ', $col);
+    $col = preg_replace('/\s+/', ' ', $col);
+    return strtolower(trim($col));
+}
+
+/** Sniffs whether the file uses comma or semicolon as its field delimiter (some regional exports use ';'). */
+function irDetectDelimiter(string $csvContent): string {
+    $firstLine = strtok($csvContent, "\r\n") ?: '';
+    $commas     = substr_count($firstLine, ',');
+    $semicolons = substr_count($firstLine, ';');
+    return $semicolons > $commas ? ';' : ',';
 }
 
 /**
- * Parse cell → YYYY-MM-DD.
- * $notNull=true  → returns '1900-01-01' when blank (for NOT NULL date cols).
- * $notNull=false → returns null when blank.
+ * Reads a CSV string (already fetched) into an array of associative rows keyed by
+ * SHEET_COLUMN_MAP values. Uses a real stream-based CSV parser (fgetcsv) rather than
+ * splitting on newlines first — a naive split breaks on any quoted field that itself
+ * contains a line break, such as the wrapped "Admin Flagged / Delinquent?" header cell
+ * exported from Google Sheets/Excel, which otherwise misaligns every column.
+ *
+ * Also returns 'raw_header' + 'mapped_header' so the UI can show a diagnostic table
+ * when nothing matches, instead of a dead-end "no rows found" message.
  */
-function xdate($raw, bool $notNull = false): ?string
-{
-    $fallback = $notNull ? '1900-01-01' : null;
+function irParseCsv(string $csvContent): array {
+    // Strip a leading UTF-8 BOM, which Google Sheets/Excel CSV exports commonly include
+    // and which would otherwise corrupt matching on the very first header ("Control #").
+    $csvContent = preg_replace('/^\xEF\xBB\xBF/', '', $csvContent);
+    $delimiter  = irDetectDelimiter($csvContent);
 
-    if ($raw === null || $raw === '') return $fallback;
+    $stream = fopen('php://temp', 'r+');
+    fwrite($stream, $csvContent);
+    rewind($stream);
 
-    // Excel serial date (not a plain year number)
-    if (is_numeric($raw) && (int)$raw > 40000 && (int)$raw < 2958466) {
-        return date('Y-m-d', ((int)$raw - 25569) * 86400);
+    $rawHeader = fgetcsv($stream, 0, $delimiter);
+    if ($rawHeader === false || $rawHeader === null) {
+        fclose($stream);
+        return ['header' => [], 'rows' => [], 'raw_header' => [], 'delimiter' => $delimiter];
     }
 
-    $s = trim((string)$raw);
-    if ($s === '' || strtolower($s) === 'nan') return $fallback;
-
-    if (preg_match('/^\d{4}$/', $s))                                return $s . '-01-01';
-    if (preg_match('#^(\d{1,2})/(\d{1,2})/(\d{4})$#', $s, $m))    return sprintf('%04d-%02d-%02d', $m[3], $m[1], $m[2]);
-    if (preg_match('#^(\d{1,2})-(\d{1,2})-(\d{4})$#', $s, $m))    return sprintf('%04d-%02d-%02d', $m[3], $m[2], $m[1]);
-    if (preg_match('/^\d{4}-\d{2}-\d{2}/', $s))                    return substr($s, 0, 10);
-
-    $ts = strtotime($s);
-    return ($ts !== false) ? date('Y-m-d', $ts) : $fallback;
-}
-
-/** Always returns float — 0.0 when blank. */
-function xfloat($v): float
-{
-    if ($v === null || $v === '') return 0.0;
-    $s = preg_replace('/[^\d.\-]/', '', (string)$v);
-    return is_numeric($s) ? (float)$s : 0.0;
-}
-
-/** Excel Particulars text → system enum. Always returns a non-empty string. */
-function mapParticulars($raw): string
-{
-    $s = strtolower(xstr($raw));
-    if (str_contains($s, 'new'))   return 'New Niche';
-    if (str_contains($s, 'exhum')) return 'Exhume';
-    return 'Maintenance Fee';
-}
-
-/** Extract "(YYYY)" or "(YYYY-YYYY)" from OR# cell → coverage year string. */
-function extractCoverageYear(string $orRaw): string
-{
-    if (preg_match('/\((\d{4}(?:-\d{4})?)\)/', $orRaw, $m)) return $m[1];
-    return '';
-}
-
-/** Strip "(YYYY-YYYY)" suffix → bare OR number. Returns null if nothing left. */
-function cleanOrNumber(string $orRaw): ?string
-{
-    $clean = trim(preg_replace('/\(\d{4}(?:-\d{4})?\)/', '', $orRaw));
-    return $clean === '' ? null : $clean;
-}
-
-/** Build record_code: CEM-{LETTER}-{0001} */
-function buildRecordCode(string $letter, $ctrl): string
-{
-    $n = str_pad(preg_replace('/\D/', '', (string)$ctrl) ?: '0', 4, '0', STR_PAD_LEFT);
-    return 'CEM-' . strtoupper($letter) . '-' . $n;
-}
-
-/** Detect which 0-based column index holds each field. -1 = not found. */
-function detectHeaderMap(array $headers): array
-{
-    $map = array_fill_keys(
-        ['control','deceased','address','payor','year_died','particulars','amount','or_number','date_paid','delinquent'],
-        -1
-    );
-    foreach ($headers as $i => $raw) {
-        $h = strtolower(trim((string)$raw));
-        if ($h === '') continue;
-        if      (str_contains($h, 'control'))                                         $map['control']     = $i;
-        elseif  (str_contains($h, 'deceased') || str_contains($h, 'name of'))        $map['deceased']    = $i;
-        elseif  (str_contains($h, 'address'))                                         $map['address']     = $i;
-        elseif  (str_contains($h, 'payor') || str_contains($h, 'payer'))             $map['payor']       = $i;
-        elseif  (str_contains($h, 'year') || str_contains($h, 'date of death')
-               || str_contains($h, 'year died'))                                      $map['year_died']   = $i;
-        elseif  (str_contains($h, 'particular'))                                      $map['particulars'] = $i;
-        elseif  (str_contains($h, 'amount'))                                          $map['amount']      = $i;
-        elseif  (str_contains($h, 'or') && (str_contains($h, '#')
-               || str_contains($h, 'num') || str_contains($h, 'receipt')))           $map['or_number']   = $i;
-        elseif  (str_contains($h, 'date paid') || str_contains($h, 'datepaid'))      $map['date_paid']   = $i;
-        elseif  (str_contains($h, 'delinq'))                                          $map['delinquent']  = $i;
-    }
-    return $map;
-}
-
-function cv(array $row, int $idx) { return ($idx >= 0 && isset($row[$idx])) ? $row[$idx] : null; }
-
-// ══════════════════════════════════════════════════════════════════════════════
-//  IMPORT PROCESSING
-// ══════════════════════════════════════════════════════════════════════════════
-$importResult = null;
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['excel_file'])) {
-
-    if (!$spreadsheetAvailable) {
-        $importResult = ['error' => 'PhpSpreadsheet not installed. Run: <code>composer require phpoffice/phpspreadsheet</code>'];
-        goto RENDER_PAGE;
+    $header = [];
+    foreach ($rawHeader as $col) {
+        $key = irNormalizeHeaderKey((string)$col);
+        $header[] = SHEET_COLUMN_MAP[$key] ?? null; // null = unmapped/ignored column
     }
 
-    $file = $_FILES['excel_file'];
-    if ($file['error'] !== UPLOAD_ERR_OK) {
-        $importResult = ['error' => 'Upload error code ' . $file['error']];
-        goto RENDER_PAGE;
+    $rows = [];
+    while (($cells = fgetcsv($stream, 0, $delimiter)) !== false) {
+        if ($cells === null) continue;
+        if (count($cells) === 1 && trim((string)($cells[0] ?? '')) === '') continue; // blank line
+
+        $row = [];
+        foreach ($header as $i => $key) {
+            if ($key === null) continue;
+            $row[$key] = $cells[$i] ?? '';
+        }
+        if (!empty(array_filter($row, fn($v) => trim((string)$v) !== ''))) {
+            $rows[] = $row;
+        }
+    }
+    fclose($stream);
+    return ['header' => $header, 'rows' => $rows, 'raw_header' => $rawHeader, 'delimiter' => $delimiter];
+}
+
+/** Normalizes + validates one parsed row. Returns ['data' => [...], 'errors' => [...]] */
+function irNormalizeRow(array $row): array {
+    $errors = [];
+    foreach (REQUIRED_KEYS as $k) {
+        if (empty(trim((string)($row[$k] ?? '')))) {
+            $errors[] = "Missing required field: $k";
+        }
     }
 
-    $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
-    if (!in_array($ext, ['xlsx','xls','csv'])) {
-        $importResult = ['error' => 'Only .xlsx, .xls, or .csv files accepted.'];
-        goto RENDER_PAGE;
+    $paymentMode = irParsePaymentMode($row['payment_mode'] ?? 'niche_5yr');
+    $totalPaid   = irParseMoney($row['total_paid']   ?? 0);
+    $nicheDue    = irParseMoney($row['niche_due']     ?? 0);
+    $maintDue    = irParseMoney($row['maintenance_due'] ?? 0);
+    $exhumeDue   = irParseMoney($row['exhume_due']    ?? 0);
+
+    $reviewStatus  = trim((string)($row['review_status']  ?? ''));
+    $adminFlagged  = strtolower(trim((string)($row['admin_flagged'] ?? '')));
+    $isColumbarium = ($reviewStatus === 'Flagged - Columbarium') || ($adminFlagged === 'yes');
+
+    if ($paymentMode === 'annual_3yr' && empty(trim((string)($row['annual_due_date'] ?? '')))) {
+        $errors[] = 'annual_3yr record missing Annual Due Date';
     }
 
-    $chosenSheets    = $_POST['chosen_sheets'] ?? [];
-    $importAllSheets = empty($chosenSheets);
-
-    $stats = [
-        'records_inserted'  => 0,
-        'records_updated'   => 0,
-        'payments_inserted' => 0,
-        'payments_skipped'  => 0,
-        'rows_skipped'      => 0,
-        'sheets_processed'  => 0,
-        'errors'            => [],
+    $data = [
+        'record_code'       => trim((string)($row['record_code'] ?? '')),
+        'deceased_name'     => trim((string)($row['deceased_name'] ?? '')),
+        'address'           => trim((string)($row['address'] ?? '')),
+        'payer_name'        => trim((string)($row['payer_name'] ?? '')),
+        'payer_contact'     => trim((string)($row['payer_contact'] ?? '')),
+        'email'             => trim((string)($row['email'] ?? '')),
+        'date_of_death'     => irParseDate($row['date_of_death'] ?? null),
+        'burial_date'       => irParseDate($row['burial_date'] ?? null),
+        'block'             => trim((string)($row['block'] ?? '')),
+        'lot'               => trim((string)($row['lot'] ?? '')),
+        'layer'             => (int)($row['layer'] ?? 0),
+        'particulars'       => trim((string)($row['particulars'] ?? '')) ?: 'Burial Fee',
+        'or_number'         => trim((string)($row['or_number'] ?? '')),
+        'date_paid'         => irParseDate($row['date_paid'] ?? null),
+        'total_paid'        => $totalPaid,
+        'niche_due'         => $nicheDue,
+        'maintenance_due'   => $maintDue,
+        'exhume_due'        => $exhumeDue,
+        'payment_mode'      => $paymentMode,
+        'annual_due_date'   => irParseDate($row['annual_due_date'] ?? null),
+        'is_delinquent'     => $isColumbarium ? 1 : 0,
+        'status'            => $isColumbarium ? 'DELINQUENT' : 'ACTIVE',
+        'delinquent_reason' => trim((string)($row['delinquent_reason'] ?? '')),
+        'delinquent_notes'  => trim((string)($row['delinquent_notes'] ?? '')),
     ];
 
-    try {
-        $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($file['tmp_name']);
-        $reader->setReadDataOnly(true);
-        $spreadsheet = $reader->load($file['tmp_name']);
-
-        $seenCodes = []; // record_code → id
-
-        foreach ($spreadsheet->getSheetNames() as $sheetName) {
-
-            if (!$importAllSheets && !in_array($sheetName, $chosenSheets)) continue;
-
-            $ws   = $spreadsheet->getSheetByName($sheetName);
-            $rows = $ws->toArray(null, true, true, false);
-            if (count($rows) < 2) continue;
-
-            // Find header row
-            $hRow = -1; $hMap = [];
-            for ($r = 0; $r < min(10, count($rows)); $r++) {
-                $candidate = detectHeaderMap($rows[$r]);
-                if ($candidate['deceased'] >= 0 || $candidate['control'] >= 0) {
-                    $hRow = $r; $hMap = $candidate; break;
-                }
-            }
-            if ($hRow < 0) {
-                $stats['errors'][] = "Sheet \"{$sheetName}\": header not found — skipped.";
-                continue;
-            }
-
-            $letter = strtoupper(preg_replace('/[^A-Za-z]/', '', $sheetName)[0] ?? 'X');
-            $stats['sheets_processed']++;
-
-            for ($r = $hRow + 1; $r < count($rows); $r++) {
-                $row = $rows[$r];
-
-                // ── Read cells ───────────────────────────────────────────────
-                $deceasedName = xstr(cv($row, $hMap['deceased']));
-                if ($deceasedName === '') { $stats['rows_skipped']++; continue; }
-
-                $address      = xstr(cv($row, $hMap['address']));
-                $payorName    = xstr(cv($row, $hMap['payor']));
-                $rawYear      = cv($row, $hMap['year_died']);
-                $rawPart      = cv($row, $hMap['particulars']);
-                $rawAmount    = cv($row, $hMap['amount']);
-                $rawOr        = xstr(cv($row, $hMap['or_number']));
-                $rawDatePaid  = cv($row, $hMap['date_paid']);
-
-                // ── Typed / safe values ──────────────────────────────────────
-
-                // NOT NULL string columns → use fallback if blank
-                $address    = ($address   !== '') ? $address   : 'N/A';
-                $payorName  = ($payorName !== '') ? $payorName : 'Unknown';
-
-                // Date of death — NOT NULL in DB
-                $dateOfDeath = xdate($rawYear, true);   // '1900-01-01' if blank
-
-                // Particulars — NOT NULL
-                $particulars = mapParticulars($rawPart);
-
-                // Amount from Excel = total amount PAID in this payment
-                $amountPaid  = xfloat($rawAmount);      // float, 0.0 if blank
-
-                // OR number & coverage year
-                $orNumber    = ($rawOr !== '') ? cleanOrNumber($rawOr) : null;
-                $coverageYear = extractCoverageYear($rawOr);
-
-                // Date paid — nullable
-              $datePaid = xdate($rawDatePaid, false);
-
-if (empty($datePaid)) {
-    $datePaid = date('Y-m-d'); // fallback if CSV has empty date
+    return ['data' => $data, 'errors' => $errors];
 }
 
-                $recordCode  = buildRecordCode($letter, cv($row, $hMap['control']));
+// ══════════════════════════════════════════════════════════════════════
+// STEP 1 — FETCH SOURCE (upload or published Google Sheet CSV URL)
+// ══════════════════════════════════════════════════════════════════════
+$csvContent = null;
+$fetchError = null;
 
-                // ── UPSERT cemetery_records ──────────────────────────────────
-                if (!isset($seenCodes[$recordCode])) {
-
-                    $db->query("SELECT id FROM cemetery_records WHERE record_code = :rc LIMIT 1");
-                    $db->bind(':rc', $recordCode);
-                    $existing = $db->single();
-
-                    if ($existing) {
-                        // UPDATE — preserve block/lot/layer/email; only fill blanks
-                        $db->query("
-                            UPDATE cemetery_records SET
-                                deceased_name     = :deceased_name,
-                                address           = CASE WHEN :addr <> 'N/A'     THEN :addr2     ELSE address      END,
-                                payer_name        = CASE WHEN :payer <> 'Unknown' THEN :payer2    ELSE payer_name   END,
-                                date_of_death     = CASE WHEN :dod <> '1900-01-01' THEN :dod2    ELSE date_of_death END,
-                                particulars       = COALESCE(particulars, :particulars),
-                                last_payment_date = CASE
-                                    WHEN :lpd IS NOT NULL
-                                     AND (last_payment_date IS NULL OR :lpd2 > last_payment_date)
-                                    THEN :lpd3 ELSE last_payment_date END
-                            WHERE record_code = :rc
-                        ");
-                        $db->bind(':deceased_name', $deceasedName);
-                        $db->bind(':addr',          $address);
-                        $db->bind(':addr2',         $address);
-                        $db->bind(':payer',         $payorName);
-                        $db->bind(':payer2',        $payorName);
-                        $db->bind(':dod',           $dateOfDeath);
-                        $db->bind(':dod2',          $dateOfDeath);
-                        $db->bind(':particulars',   $particulars);
-                        $db->bind(':lpd',           $datePaid);
-                        $db->bind(':lpd2',          $datePaid);
-                        $db->bind(':lpd3',          $datePaid);
-                        $db->bind(':rc',            $recordCode);
-                        $db->execute();
-
-                        $seenCodes[$recordCode] = (int)$existing['id'];
-                        $stats['records_updated']++;
-
-                    } else {
-                        // INSERT new record
-                        $db->query("
-                            INSERT INTO cemetery_records
-                                (record_code, deceased_name, address, date_of_death,
-                                 payer_name, particulars, status,
-                                 last_payment_date, created_at)
-                            VALUES
-                                (:record_code, :deceased_name, :address, :date_of_death,
-                                 :payer_name, :particulars, 'Active',
-                                 :last_payment_date, NOW())
-                        ");
-                        $db->bind(':record_code',       $recordCode);
-                        $db->bind(':deceased_name',     $deceasedName);
-                        $db->bind(':address',           $address);
-                        $db->bind(':date_of_death',     $dateOfDeath);
-                        $db->bind(':payer_name',        $payorName);
-                        $db->bind(':particulars',       $particulars);
-                        $db->bind(':last_payment_date', $datePaid);
-                        $db->execute();
-
-                        $db->query("SELECT id FROM cemetery_records WHERE record_code = :rc LIMIT 1");
-                        $db->bind(':rc', $recordCode);
-                        $newRow = $db->single();
-
-                        $seenCodes[$recordCode] = (int)($newRow['id'] ?? 0);
-                        $stats['records_inserted']++;
-                    }
-                }
-
-                $recordId = $seenCodes[$recordCode];
-
-                // ── INSERT payment row ───────────────────────────────────────
-                // Amount column = amount paid for this payment (total_paid)
-                if ($orNumber !== null && $recordId > 0) {
-
-                    $db->query("SELECT id FROM payments WHERE or_number = :orn AND record_id = :rid LIMIT 1");
-                    $db->bind(':orn', $orNumber);
-                    $db->bind(':rid', $recordId);
-                    $existingPay = $db->single();
-
-                    if ($existingPay) {
-                        $stats['payments_skipped']++;
-                    } else {
-                        $db->query("
-                            INSERT INTO payments
-                                (record_id, or_number, payer_name,
-                                 amount, balance_before, balance_after,
-                                 status, particulars, coverage_year,
-                                 date_paid, penalty_amount, created_at)
-                            VALUES
-                                (:record_id, :or_number, :payer_name,
-                                 :amount, :balance_before, 0,
-                                 'confirmed', :particulars, :coverage_year,
-                                 :date_paid, 0, NOW())
-                        ");
-                        $db->bind(':record_id',      $recordId);
-                        $db->bind(':or_number',      $orNumber);
-                        $db->bind(':payer_name',     $payorName);
-                        $db->bind(':amount',         $amountPaid);        // ← Excel Amount = amount paid
-                        $db->bind(':balance_before', $amountPaid);        // balance before = same as paid
-                        $db->bind(':particulars',    $particulars);
-                        $db->bind(':coverage_year',  $coverageYear);
-                        $db->bind(':date_paid',      $datePaid);
-                        $db->execute();
-
-                        $stats['payments_inserted']++;
-                    }
-
-                } elseif ($orNumber === null && $amountPaid > 0) {
-                    // Has amount but no OR number — log as warning, still skip insert
-                    $stats['errors'][] = "Row " . ($r + 1) . " ({$deceasedName}): amount ₱{$amountPaid} has no OR# — payment not inserted.";
-                }
-
-            } // end row loop
-        } // end sheet loop
-
-        $importResult = ['stats' => $stats];
-
-        if (function_exists('logAudit')) {
-            $total = $stats['records_inserted'] + $stats['records_updated'];
-            logAudit(getCurrentUserId(), 'import_excel',
-                "Excel import — {$total} records ({$stats['records_inserted']} new, " .
-                "{$stats['records_updated']} updated), {$stats['payments_inserted']} payments, " .
-                "{$stats['sheets_processed']} sheet(s)");
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'preview') {
+    if (!empty($_FILES['csv_file']['tmp_name']) && is_uploaded_file($_FILES['csv_file']['tmp_name'])) {
+        $csvContent = file_get_contents($_FILES['csv_file']['tmp_name']);
+    } elseif (!empty($_POST['sheet_url'])) {
+        $url = sanitize($_POST['sheet_url']);
+        // Convert a normal Google Sheet URL to its CSV export endpoint when possible.
+        if (preg_match('#/spreadsheets/d/([a-zA-Z0-9_-]+)#', $url, $m)) {
+            $gid = 0;
+            if (preg_match('/[?&#]gid=(\d+)/', $url, $gm)) $gid = (int)$gm[1];
+            $url = "https://docs.google.com/spreadsheets/d/{$m[1]}/export?format=csv&gid={$gid}";
         }
-
-    } catch (\Exception $e) {
-        $importResult = ['error' => 'Could not read file: ' . htmlspecialchars($e->getMessage())];
+        $ctx = stream_context_create(['http' => ['timeout' => 15]]);
+        $csvContent = @file_get_contents($url, false, $ctx);
+        if ($csvContent === false) {
+            $fetchError = 'Could not fetch that Google Sheet URL. Make sure it is published/shared as "Anyone with the link — Viewer", then try again.';
+        }
+    } else {
+        $fetchError = 'Upload a CSV file or paste a published Google Sheet URL.';
     }
 }
 
-RENDER_PAGE:
-include __DIR__ . '/../templates/header.php';
+// ══════════════════════════════════════════════════════════════════════
+// STEP 2 — PREVIEW (parse + validate, no DB writes)
+// ══════════════════════════════════════════════════════════════════════
+$previewRows  = [];
+$headerDebug  = null;
+if ($csvContent !== null && $fetchError === null) {
+    $parsed = irParseCsv($csvContent);
+    if (empty($parsed['rows'])) {
+        $fetchError  = 'No data rows found — see the header check below to find out why.';
+        $headerDebug = [];
+        foreach ($parsed['raw_header'] as $i => $col) {
+            $headerDebug[] = [
+                'index'    => $i + 1,
+                'raw'      => $col,
+                'mapped'   => $parsed['header'][$i] ?? null,
+            ];
+        }
+    } else {
+        foreach ($parsed['rows'] as $row) {
+            $norm = irNormalizeRow($row);
+            $previewRows[] = $norm;
+        }
+        $_SESSION['import_preview'] = $previewRows;
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// STEP 3 — COMMIT (actual upsert)
+// ══════════════════════════════════════════════════════════════════════
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'commit') {
+    $rows = $_SESSION['import_preview'] ?? [];
+    $imported = 0;
+    $skipped  = 0;
+
+    foreach ($rows as $r) {
+        if (!empty($r['errors'])) { $skipped++; continue; }
+        $d = $r['data'];
+
+        // Upsert cemetery_records by record_code
+        $db->query("
+            INSERT INTO cemetery_records
+                (record_code, deceased_name, address, payer_name, payer_contact, email,
+                 date_of_death, burial_date, block, lot, layer, particulars,
+                 total_due, maintenance_due, exhume_due,
+                 payment_mode, annual_due_date, is_delinquent, status,
+                 delinquent_reason, delinquent_notes, delinquent_flagged_at)
+            VALUES
+                (:record_code, :deceased_name, :address, :payer_name, :payer_contact, :email,
+                 :date_of_death, :burial_date, :block, :lot, :layer, :particulars,
+                 :niche_due, :maintenance_due, :exhume_due,
+                 :payment_mode, :annual_due_date, :is_delinquent, :status,
+                 :delinquent_reason, :delinquent_notes,
+                 IF(:is_delinquent2 = 1, NOW(), NULL))
+            ON DUPLICATE KEY UPDATE
+                deceased_name      = VALUES(deceased_name),
+                address            = VALUES(address),
+                payer_name         = VALUES(payer_name),
+                payer_contact      = VALUES(payer_contact),
+                email              = VALUES(email),
+                date_of_death      = VALUES(date_of_death),
+                burial_date        = VALUES(burial_date),
+                block              = VALUES(block),
+                lot                = VALUES(lot),
+                layer              = VALUES(layer),
+                particulars        = VALUES(particulars),
+                total_due          = VALUES(total_due),
+                maintenance_due    = VALUES(maintenance_due),
+                exhume_due         = VALUES(exhume_due),
+                payment_mode       = VALUES(payment_mode),
+                annual_due_date    = VALUES(annual_due_date),
+                is_delinquent      = VALUES(is_delinquent),
+                status             = VALUES(status),
+                delinquent_reason  = VALUES(delinquent_reason),
+                delinquent_notes   = VALUES(delinquent_notes)
+        ");
+        $db->bind(':record_code',       $d['record_code']);
+        $db->bind(':deceased_name',     $d['deceased_name']);
+        $db->bind(':address',           $d['address']);
+        $db->bind(':payer_name',        $d['payer_name']);
+        $db->bind(':payer_contact',     $d['payer_contact']);
+        $db->bind(':email',             $d['email']);
+        $db->bind(':date_of_death',     $d['date_of_death']);
+        $db->bind(':burial_date',       $d['burial_date']);
+        $db->bind(':block',             $d['block']);
+        $db->bind(':lot',               $d['lot']);
+        $db->bind(':layer',             $d['layer']);
+        $db->bind(':particulars',       $d['particulars']);
+        $db->bind(':niche_due',         $d['niche_due']);
+        $db->bind(':maintenance_due',   $d['maintenance_due']);
+        $db->bind(':exhume_due',        $d['exhume_due']);
+        $db->bind(':payment_mode',      $d['payment_mode']);
+        $db->bind(':annual_due_date',   $d['annual_due_date']);
+        $db->bind(':is_delinquent',     $d['is_delinquent']);
+        $db->bind(':is_delinquent2',    $d['is_delinquent']);
+        $db->bind(':status',            $d['status']);
+        $db->bind(':delinquent_reason', $d['delinquent_reason']);
+        $db->bind(':delinquent_notes',  $d['delinquent_notes']);
+
+        if ($db->execute()) {
+            $imported++;
+
+            // Record the ledger's paid amount as a confirmed payment, if any
+            if ($d['total_paid'] > 0) {
+                $db->query("SELECT id FROM cemetery_records WHERE record_code = :rc");
+                $db->bind(':rc', $d['record_code']);
+                $recId = $db->single()['id'] ?? null;
+
+                if ($recId) {
+                    $db->query("
+                        INSERT INTO payments (record_id, payer_name, amount, or_number, particulars, status, created_at)
+                        VALUES (:rid, :payer, :amt, :orn, :part, 'confirmed', :dt)
+                        ON DUPLICATE KEY UPDATE amount = VALUES(amount)
+                    ");
+                    $db->bind(':rid',  $recId);
+                    $db->bind(':payer', $d['payer_name']);
+                    $db->bind(':amt',   $d['total_paid']);
+                    $db->bind(':orn',   $d['or_number']);
+                    $db->bind(':part',  $d['particulars']);
+                    $db->bind(':dt',    $d['date_paid'] ?? date('Y-m-d'));
+                    $db->execute();
+                }
+            }
+        } else {
+            $skipped++;
+        }
+    }
+
+    logAudit(getCurrentUserId(), 'import_records', "Imported $imported record(s) from Google Sheet CSV, skipped $skipped.");
+    setFlashMessage($skipped > 0 ? 'danger' : 'success',
+        "Import complete: $imported record(s) imported/updated" . ($skipped > 0 ? ", $skipped skipped (see errors)." : "."));
+    unset($_SESSION['import_preview']);
+    header('Location: import_records.php');
+    exit;
+}
 ?>
+<?php include '../templates/header.php'; ?>
 
 <style>
-.xli-hero{
-    background:linear-gradient(135deg,#064e3b 0%,#065f46 50%,#047857 100%);
-    border-radius:16px;padding:1.4rem 2rem;margin-bottom:1.5rem;
-    color:#fff;display:flex;align-items:center;justify-content:space-between;
-    flex-wrap:wrap;gap:1rem;box-shadow:0 6px 24px rgba(4,120,87,.3);
-}
-.xli-hero h2{color:#fff;margin:0;font-size:1.4rem;font-weight:800;}
-.xli-hero p {color:rgba(255,255,255,.75);margin:.2rem 0 0;font-size:.83rem;}
-
-.xli-card{
-    background:#fff;border-radius:14px;border:1px solid #e2e8f0;
-    box-shadow:0 2px 12px rgba(0,0,0,.06);padding:1.5rem;margin-bottom:1.25rem;
-}
-.xli-card-title{
-    font-size:.9rem;font-weight:800;color:#065f46;margin-bottom:1.1rem;
-    padding-bottom:.65rem;border-bottom:2px solid #059669;
-    display:flex;align-items:center;gap:.5rem;
-}
-
-.drop-zone{
-    border:2.5px dashed #6ee7b7;border-radius:12px;padding:2.5rem 1.5rem;
-    text-align:center;background:#f0fdf4;cursor:pointer;transition:all .2s;
-}
-.drop-zone:hover,.drop-zone.dragover{border-color:#059669;background:#d1fae5;}
-.drop-zone input[type=file]{display:none;}
-.dz-icon{font-size:2.6rem;margin-bottom:.5rem;display:block;}
-.dz-label{font-size:.9rem;font-weight:700;color:#065f46;margin-bottom:.2rem;}
-.dz-sub{font-size:.76rem;color:#6b7280;}
-#fileNameDisplay{font-size:.82rem;color:#1e293b;margin-top:.65rem;font-weight:600;}
-
-#sheetSelectWrap{display:none;margin-top:1rem;}
-.sheet-chips{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.9rem;}
-.sheet-chip{
-    display:inline-flex;align-items:center;gap:.35rem;cursor:pointer;
-    border:1.5px solid #d1fae5;border-radius:8px;padding:.3rem .75rem;
-    font-size:.8rem;font-weight:600;color:#065f46;background:#f0fdf4;
-    transition:all .15s;user-select:none;
-}
-.sheet-chip input{accent-color:#059669;}
-.sheet-chip:hover{border-color:#059669;background:#d1fae5;}
-
-.btn-xli{
-    background:linear-gradient(135deg,#059669,#047857);color:#fff;border:none;
-    border-radius:10px;padding:.75rem 1.5rem;font-size:.93rem;font-weight:700;
-    cursor:pointer;transition:all .2s;box-shadow:0 4px 14px rgba(5,150,105,.3);
-    display:inline-flex;align-items:center;gap:.5rem;width:100%;justify-content:center;
-}
-.btn-xli:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(5,150,105,.4);}
-.btn-xli:disabled{opacity:.5;cursor:not-allowed;transform:none;}
-
-.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:.6rem;margin-bottom:1rem;}
-.stat-box{border-radius:10px;padding:.85rem 1rem;display:flex;align-items:center;gap:.7rem;}
-.stat-box.green {background:#f0fdf4;border:1px solid #86efac;}
-.stat-box.blue  {background:#eff6ff;border:1px solid #93c5fd;}
-.stat-box.yellow{background:#fefce8;border:1px solid #fde047;}
-.stat-box.slate {background:#f8fafc;border:1px solid #cbd5e1;}
-.sb-icon{font-size:1.25rem;}
-.sb-val {font-size:1.35rem;font-weight:900;line-height:1;}
-.sb-lbl {font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;margin-top:2px;}
-.green .sb-val,.green .sb-lbl{color:#166534;}
-.blue  .sb-val,.blue  .sb-lbl{color:#1e40af;}
-.yellow.sb-val,.yellow.sb-lbl{color:#854d0e;}
-.slate .sb-val,.slate .sb-lbl{color:#334155;}
-
-.err-list{
-    max-height:160px;overflow-y:auto;background:#fef2f2;border:1px solid #fca5a5;
-    border-radius:8px;padding:.75rem 1rem;font-size:.74rem;color:#7f1d1d;
-    font-family:monospace;line-height:1.9;
-}
-
-.col-map{width:100%;border-collapse:collapse;font-size:.78rem;}
-.col-map th{background:#f0fdf4;color:#065f46;font-weight:700;padding:.45rem .75rem;border:1px solid #d1fae5;}
-.col-map td{padding:.4rem .75rem;border:1px solid #e2e8f0;vertical-align:top;}
-.col-map tr:nth-child(even) td{background:#f8fffe;}
-.bx{display:inline-block;border-radius:4px;padding:1px 7px;font-size:.7rem;font-weight:700;}
-.bx-e{background:#dbeafe;color:#1e40af;}
-.bx-s{background:#d1fae5;color:#065f46;}
-.bx-p{background:#fef9c3;color:#713f12;}
-
-.install-warn{background:#fef3c7;border:1.5px solid #f59e0b;border-radius:12px;padding:1.1rem 1.25rem;margin-bottom:1.25rem;}
-.install-warn code{display:block;background:#1e293b;color:#fbbf24;border-radius:8px;padding:.6rem 1rem;font-size:.85rem;margin:.6rem 0 0;}
+:root { --ir-navy:#0d1b2a; --ir-border:#e8eaf0; --ir-radius:12px; }
+.ir-page { font-family:'Sora',sans-serif; background:#f5f6fa; min-height:100vh; }
+.ir-header { background:linear-gradient(135deg,#0d1b2a 0%,#1e3a5f 60%,#0d2d4a 100%); border-radius:16px; padding:1.4rem 2rem; margin-bottom:1.4rem; }
+.ir-header h2 { margin:0; font-size:1.3rem; font-weight:800; color:#fff; }
+.ir-header p  { margin:.25rem 0 0; color:rgba(255,255,255,.6); font-size:.8rem; }
+.ir-card { background:#fff; border:1px solid var(--ir-border); border-radius:var(--ir-radius); padding:1.2rem 1.4rem; margin-bottom:1.2rem; box-shadow:0 2px 12px rgba(13,27,42,.07); }
+.ir-card h6 { font-weight:700; margin-bottom:.8rem; }
+.ir-table { width:100%; font-size:.78rem; border-collapse:collapse; }
+.ir-table th { background:#f8fafc; font-size:.66rem; text-transform:uppercase; letter-spacing:.05em; color:#94a3b8; padding:.5rem .7rem; border-bottom:2px solid #e8eaf0; white-space:nowrap; }
+.ir-table td { padding:.5rem .7rem; border-bottom:1px solid #f1f5f9; }
+.ir-row-error td { background:#fff1f2; }
+.ir-row-columbarium td { background:#faf5ff; }
+.ir-badge { font-size:.65rem; font-weight:700; padding:2px 8px; border-radius:20px; }
+.ir-badge-ok    { background:#d1fae5; color:#065f46; }
+.ir-badge-err   { background:#fee2e2; color:#991b1b; }
+.ir-badge-cb    { background:#0a0a0a; color:#fca5a5; }
+.ir-badge-review{ background:#f5f3ff; color:#5b21b6; }
 </style>
 
-<div class="container-fluid px-4 py-3">
+<div class="ir-page">
+<div class="container-fluid px-3 py-3">
 
-<div class="xli-hero mt-2">
-    <div>
-        <h2><i class="bi bi-file-earmark-excel me-2"></i>Import Excel Cemetery Records</h2>
-        <p>Upload your LGU Excel workbook — all sheets processed automatically · Amount column = amount paid per payment</p>
-    </div>
-    <a href="records.php" class="btn btn-light btn-sm fw-bold">
-        <i class="bi bi-arrow-left me-1"></i>Back to Records
-    </a>
+<?php if ($flash = getFlashMessage()): ?>
+<div class="flash-alert flash-<?= $flash['type'] ?>" style="border-radius:11px;padding:11px 16px;margin-bottom:16px;">
+    <?= $flash['message'] ?>
+</div>
+<?php endif; ?>
+
+<div class="ir-header">
+    <h2><i class="bi bi-cloud-arrow-down-fill"></i> Import Records</h2>
+    <p>Pull records from the Google Sheet (Sheet E, enhanced layout) into Records Management. No penalties are ever applied on import.</p>
 </div>
 
-<div class="row g-3">
-
-<!-- LEFT: Upload + Results -->
-<div class="col-lg-8">
-
-    <?php if (!$spreadsheetAvailable): ?>
-    <div class="install-warn">
-        <strong><i class="bi bi-exclamation-triangle-fill text-warning me-1"></i>PhpSpreadsheet not installed</strong><br>
-        <small>Run this in your project root then refresh:</small>
-        <code>composer require phpoffice/phpspreadsheet</code>
-    </div>
+<div class="ir-card">
+    <h6><i class="bi bi-upload"></i> Step 1 — Source</h6>
+    <form method="POST" enctype="multipart/form-data" class="d-flex gap-3 flex-wrap align-items-end">
+        <input type="hidden" name="action" value="preview">
+        <div style="min-width:260px;">
+            <label class="form-label small fw-bold">Upload CSV export</label>
+            <input type="file" name="csv_file" accept=".csv" class="form-control form-control-sm">
+        </div>
+        <div class="text-muted small">— or —</div>
+        <div class="flex-grow-1" style="min-width:280px;">
+            <label class="form-label small fw-bold">Published Google Sheet URL</label>
+            <input type="url" name="sheet_url" class="form-control form-control-sm"
+                   placeholder="https://docs.google.com/spreadsheets/d/…">
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary"><i class="bi bi-search"></i> Preview Import</button>
+    </form>
+    <?php if ($fetchError): ?>
+        <div class="alert alert-danger mt-3 mb-0 py-2 small"><?= htmlspecialchars($fetchError) ?></div>
     <?php endif; ?>
 
-    <?php if ($importResult && isset($importResult['error'])): ?>
-    <div class="alert alert-danger d-flex align-items-start gap-2 mb-3" style="border-radius:10px;">
-        <i class="bi bi-x-octagon-fill fs-5 mt-1 flex-shrink-0"></i>
-        <div><?= $importResult['error'] ?></div>
+    <?php if ($headerDebug !== null): ?>
+    <div class="mt-3">
+        <div class="small fw-bold mb-1">Header check — first row of your file, column by column:</div>
+        <div class="table-responsive">
+            <table class="ir-table">
+                <thead><tr><th>#</th><th>Text found in your CSV</th><th>Recognized as</th></tr></thead>
+                <tbody>
+                <?php foreach ($headerDebug as $h): ?>
+                    <tr class="<?= $h['mapped'] === null ? 'ir-row-error' : '' ?>">
+                        <td><?= $h['index'] ?></td>
+                        <td><code><?= htmlspecialchars($h['raw']) ?></code></td>
+                        <td>
+                            <?php if ($h['mapped'] !== null): ?>
+                                <span class="ir-badge ir-badge-ok"><?= htmlspecialchars($h['mapped']) ?></span>
+                            <?php else: ?>
+                                <span class="ir-badge ir-badge-err">Not recognized — ignored</span>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+        <p class="small text-muted mt-2 mb-0">
+            If every column shows "Not recognized," the file's header text doesn't match the
+            "E - Records" tab exactly (extra spaces, renamed columns, or a different export/tab).
+            Re-export straight from that tab, or rename your columns to match the sheet's headers.
+        </p>
     </div>
     <?php endif; ?>
+</div>
 
-    <?php if ($importResult && isset($importResult['stats'])): ?>
-    <?php $s = $importResult['stats']; $hasErr = !empty($s['errors']); ?>
-    <div class="xli-card" style="border-color:<?= $hasErr ? '#fca5a5' : '#86efac' ?>;background:<?= $hasErr ? '#fff' : '#f0fdf4' ?>;">
-        <div class="xli-card-title" style="border-color:<?= $hasErr ? '#f87171' : '#22c55e' ?>;">
-            <i class="bi bi-<?= $hasErr ? 'exclamation-triangle-fill text-warning' : 'check-circle-fill text-success' ?>"></i>
-            Import <?= $hasErr ? 'Completed with Warnings' : 'Successful' ?>
-        </div>
-        <div class="stat-grid">
-            <div class="stat-box green"><span class="sb-icon">📄</span><div><div class="sb-val"><?= $s['records_inserted'] ?></div><div class="sb-lbl">Records Added</div></div></div>
-            <div class="stat-box blue"> <span class="sb-icon">🔄</span><div><div class="sb-val"><?= $s['records_updated'] ?></div><div class="sb-lbl">Records Updated</div></div></div>
-            <div class="stat-box green"><span class="sb-icon">💰</span><div><div class="sb-val"><?= $s['payments_inserted'] ?></div><div class="sb-lbl">Payments Added</div></div></div>
-            <div class="stat-box yellow"><span class="sb-icon">⏭️</span><div><div class="sb-val"><?= $s['payments_skipped'] + $s['rows_skipped'] ?></div><div class="sb-lbl">Rows Skipped</div></div></div>
-            <div class="stat-box slate"><span class="sb-icon">📋</span><div><div class="sb-val"><?= $s['sheets_processed'] ?></div><div class="sb-lbl">Sheets Done</div></div></div>
-        </div>
-        <?php if ($hasErr): ?>
-        <p style="font-size:.78rem;font-weight:700;color:#7f1d1d;margin-bottom:.4rem;"><i class="bi bi-exclamation-triangle-fill me-1"></i><?= count($s['errors']) ?> warning(s):</p>
-        <div class="err-list"><?php foreach ($s['errors'] as $e): ?><div>• <?= htmlspecialchars($e) ?></div><?php endforeach; ?></div>
-        <?php else: ?>
-        <div class="alert alert-success py-2 mb-0 mt-1" style="border-radius:8px;font-size:.79rem;">
-            <i class="bi bi-check-circle-fill me-1"></i>All rows processed successfully. Import logged in Audit.
-        </div>
-        <?php endif; ?>
-    </div>
-    <?php endif; ?>
-
-    <!-- Upload form -->
-    <div class="xli-card">
-        <div class="xli-card-title"><i class="bi bi-file-earmark-excel-fill text-success"></i>Upload Excel Workbook</div>
-        <form method="POST" enctype="multipart/form-data" id="importForm">
-            <div class="drop-zone mb-3" id="dropZone" onclick="document.getElementById('excelFile').click()">
-                <input type="file" name="excel_file" id="excelFile" accept=".xlsx,.xls,.csv">
-                <span class="dz-icon">📊</span>
-                <div class="dz-label">Click to browse or drag &amp; drop your Excel file here</div>
-                <div class="dz-sub">Accepts .xlsx · .xls · .csv — multi-sheet workbooks supported</div>
-                <div id="fileNameDisplay"></div>
-            </div>
-
-            <div id="sheetSelectWrap">
-                <p style="font-size:.82rem;font-weight:700;color:#065f46;margin-bottom:.4rem;">
-                    <i class="bi bi-layout-three-columns me-1"></i>Select sheets to import:
-                </p>
-                <div class="sheet-chips" id="sheetChips"></div>
-                <label style="font-size:.75rem;color:#6b7280;cursor:pointer;">
-                    <input type="checkbox" id="checkAll" checked style="accent-color:#059669;">
-                    &nbsp;Select / deselect all
-                </label>
-            </div>
-
-            <div class="mt-3">
-                <button type="submit" class="btn-xli" id="importBtn" disabled>
-                    <i class="bi bi-box-arrow-in-down"></i> Import Records
-                </button>
-            </div>
-            <p style="font-size:.7rem;color:#94a3b8;text-align:center;margin:.55rem 0 0;">
-                <i class="bi bi-shield-lock me-1"></i>Safe to re-run · Duplicate OR numbers skipped · Import logged in Audit
-            </p>
-        </form>
-    </div>
-
-</div><!-- /col-lg-8 -->
-
-<!-- RIGHT: Guide -->
-<div class="col-lg-4">
-
-    <div class="xli-card" style="background:#fffbeb;border-color:#fde047;">
-        <div class="xli-card-title" style="border-color:#f59e0b;color:#78350f;font-size:.85rem;">
-            <i class="bi bi-lightbulb-fill text-warning"></i> Before You Import
-        </div>
-        <ul style="font-size:.79rem;color:#374151;padding-left:1.1rem;margin:0;line-height:2.1;">
-            <li>Use the <strong>original LGU Excel workbook</strong> — no reformatting needed.</li>
-            <li>Each sheet (A, B … Z) is processed automatically.</li>
-            <li>You can <strong>choose which sheets</strong> to import after selecting the file.</li>
-            <li><strong>Safe to re-run</strong> — existing records updated, duplicate OR# skipped.</li>
-            <li><code>block</code>, <code>lot</code>, <code>email</code> stay blank — fill via Edit Record after import.</li>
-        </ul>
-    </div>
-
-    <div class="xli-card">
-        <div class="xli-card-title"><i class="bi bi-arrow-left-right text-success"></i>Column Mapping</div>
-        <table class="col-map">
-            <thead><tr><th>Excel Column</th><th>Stored In</th></tr></thead>
+<?php if (!empty($previewRows)):
+    $errCount = count(array_filter($previewRows, fn($r) => !empty($r['errors'])));
+    $cbCount  = count(array_filter($previewRows, fn($r) => empty($r['errors']) && $r['data']['is_delinquent'] === 1));
+    $okCount  = count($previewRows) - $errCount;
+?>
+<div class="ir-card">
+    <h6><i class="bi bi-eye"></i> Step 2 — Preview
+        <span class="ir-badge ir-badge-ok"><?= $okCount ?> ready</span>
+        <?php if ($errCount): ?><span class="ir-badge ir-badge-err"><?= $errCount ?> with errors</span><?php endif; ?>
+        <?php if ($cbCount): ?><span class="ir-badge ir-badge-cb"><?= $cbCount ?> → Columbarium Transfer</span><?php endif; ?>
+    </h6>
+    <div class="table-responsive">
+        <table class="ir-table">
+            <thead><tr>
+                <th>Control #</th><th>Deceased</th><th>Payer</th><th>Mode</th>
+                <th>Burial Date</th><th>Total Paid</th><th>Due</th><th>Status</th><th>Notes</th>
+            </tr></thead>
             <tbody>
-                <tr><td><span class="bx bx-e">Control #</span></td>           <td><span class="bx bx-s">record_code</span></td></tr>
-                <tr><td><span class="bx bx-e">Name of Deceased</span></td>    <td><span class="bx bx-s">deceased_name</span></td></tr>
-                <tr><td><span class="bx bx-e">Address</span></td>             <td><span class="bx bx-s">address</span></td></tr>
-                <tr><td><span class="bx bx-e">Payor</span></td>               <td><span class="bx bx-s">payer_name</span></td></tr>
-                <tr><td><span class="bx bx-e">Date of death / Year died</span></td><td><span class="bx bx-s">date_of_death</span></td></tr>
-                <tr><td><span class="bx bx-e">Particulars</span></td>         <td><span class="bx bx-s">particulars</span></td></tr>
-                <tr><td><span class="bx bx-e">Amount</span></td>              <td><span class="bx bx-p">payments.amount</span> <small>(amount paid)</small></td></tr>
-                <tr><td><span class="bx bx-e">OR #</span></td>                <td><span class="bx bx-p">payments.or_number</span> + coverage year</td></tr>
-                <tr><td><span class="bx bx-e">Date Paid</span></td>           <td><span class="bx bx-p">payments.date_paid</span></td></tr>
-                <tr><td><span class="bx bx-e">Delinquent</span></td>          <td><em style="font-size:.72rem;color:#6b7280;">reference only — not stored</em></td></tr>
+            <?php foreach ($previewRows as $r):
+                $d = $r['data'];
+                $rowClass = !empty($r['errors']) ? 'ir-row-error' : ($d['is_delinquent'] ? 'ir-row-columbarium' : '');
+            ?>
+                <tr class="<?= $rowClass ?>">
+                    <td><code><?= htmlspecialchars($d['record_code']) ?></code></td>
+                    <td><?= htmlspecialchars($d['deceased_name']) ?></td>
+                    <td><?= htmlspecialchars($d['payer_name']) ?></td>
+                    <td><?= $d['payment_mode'] === 'annual_3yr' ? '🔗 Annual 3-Yr' : '🆕 Niche 5-Yr' ?></td>
+                    <td><?= htmlspecialchars($d['burial_date'] ?? '—') ?></td>
+                    <td>₱<?= number_format($d['total_paid'], 2) ?></td>
+                    <td>₱<?= number_format($d['niche_due'] + $d['maintenance_due'] + $d['exhume_due'], 2) ?></td>
+                    <td>
+                        <?php if (!empty($r['errors'])): ?>
+                            <span class="ir-badge ir-badge-err">Error</span>
+                        <?php elseif ($d['is_delinquent']): ?>
+                            <span class="ir-badge ir-badge-cb">⚫ Columbarium</span>
+                        <?php else: ?>
+                            <span class="ir-badge ir-badge-ok">OK</span>
+                        <?php endif; ?>
+                    </td>
+                    <td class="small text-danger"><?= htmlspecialchars(implode('; ', $r['errors'])) ?></td>
+                </tr>
+            <?php endforeach; ?>
             </tbody>
         </table>
     </div>
 
-    <div class="xli-card" style="background:#f0fdf4;border-color:#86efac;">
-        <div class="xli-card-title" style="border-color:#22c55e;font-size:.85rem;">
-            <i class="bi bi-tags-fill text-success"></i>Particulars Auto-detection
-        </div>
-        <div style="font-size:.79rem;color:#065f46;line-height:1.9;">
-            <div>Contains <strong>"New"</strong> → <em>New Niche</em></div>
-            <div>Contains <strong>"Exhume"</strong> → <em>Exhume</em></div>
-            <div>Anything else → <em>Maintenance Fee</em></div>
-            <div style="margin-top:.5rem;font-size:.74rem;">
-                Coverage year extracted from OR# brackets:<br>
-                <code>5862646(2019-2023)</code> → <code>2019-2023</code>
-            </div>
-        </div>
-    </div>
+    <form method="POST" class="mt-3">
+        <input type="hidden" name="action" value="commit">
+        <button type="submit" class="btn btn-success btn-sm" <?= $okCount === 0 ? 'disabled' : '' ?>
+                onclick="return confirm('Import <?= $okCount ?> record(s) into Records Management? Rows with errors will be skipped.');">
+            <i class="bi bi-check-circle-fill"></i> Confirm Import (<?= $okCount ?> record<?= $okCount!==1?'s':'' ?>)
+        </button>
+    </form>
+</div>
+<?php endif; ?>
 
-</div><!-- /col-lg-4 -->
-</div><!-- /row -->
-</div><!-- /container -->
+</div>
+</div>
 
-<script>
-const excelFile  = document.getElementById('excelFile');
-const importBtn  = document.getElementById('importBtn');
-const fileDisp   = document.getElementById('fileNameDisplay');
-const dropZone   = document.getElementById('dropZone');
-const sheetWrap  = document.getElementById('sheetSelectWrap');
-const sheetChips = document.getElementById('sheetChips');
-const checkAll   = document.getElementById('checkAll');
-
-function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
-
-function handleFile(file) {
-    if (!file) return;
-    const ext = file.name.split('.').pop().toLowerCase();
-    if (!['xlsx','xls','csv'].includes(ext)) { alert('Please select an .xlsx, .xls, or .csv file.'); return; }
-    fileDisp.textContent = '📄 ' + file.name;
-    importBtn.disabled = false;
-    if (ext === 'xlsx' || ext === 'xls') {
-        const reader = new FileReader();
-        reader.onload = e => {
-            try {
-                const wb = XLSX.read(e.target.result, {type:'array', bookSheets:true});
-                buildChips(wb.SheetNames);
-            } catch(e) { sheetWrap.style.display='none'; }
-        };
-        reader.readAsArrayBuffer(file);
-    } else { sheetWrap.style.display='none'; }
-}
-
-function buildChips(names) {
-    sheetChips.innerHTML = '';
-    names.forEach(n => {
-        const lbl = document.createElement('label');
-        lbl.className = 'sheet-chip';
-        lbl.innerHTML = `<input type="checkbox" name="chosen_sheets[]" value="${esc(n)}" checked> ${esc(n)}`;
-        sheetChips.appendChild(lbl);
-    });
-    sheetWrap.style.display = names.length > 1 ? 'block' : 'none';
-}
-
-checkAll.addEventListener('change', function(){ sheetChips.querySelectorAll('input').forEach(cb => cb.checked = this.checked); });
-excelFile.addEventListener('change', () => handleFile(excelFile.files[0]));
-dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
-dropZone.addEventListener('drop', e => {
-    e.preventDefault(); dropZone.classList.remove('dragover');
-    const f = e.dataTransfer.files[0];
-    if (f) { const dt = new DataTransfer(); dt.items.add(f); excelFile.files = dt.files; handleFile(f); }
-});
-document.getElementById('importForm').addEventListener('submit', () => {
-    importBtn.disabled = true;
-    importBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Importing…';
-});
-</script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-<?php include __DIR__ . '/../templates/footer.php'; ?>
+<?php include '../templates/footer.php'; ?>

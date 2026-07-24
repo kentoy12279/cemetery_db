@@ -37,6 +37,7 @@ $statusOptions = ['ACTIVE', 'PAID', 'DUE', 'DELINQUENT', 'FOR_PULLOUT'];
 
 // ── PROCESS POST ──────────────────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    validateCsrfToken();
 
     $fields = [
         'deceased_name'   => sanitize($_POST['deceased_name']   ?? ''),
@@ -285,6 +286,7 @@ $pageTitle = 'Edit Record — ' . ($record['record_code'] ?? '#' . $recordId);
     <?php endif; ?>
 
     <form method="POST" novalidate class="needs-validation" id="editRecordForm">
+        <?= csrfTokenField() ?>
         <input type="hidden" name="record_id" value="<?= $recordId ?>">
 
         <!-- ── SECTION 1: Deceased Information ────────────────────────── -->

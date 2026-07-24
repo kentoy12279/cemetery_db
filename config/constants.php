@@ -27,7 +27,7 @@ define('SITE_EMAIL', 'cemetery@lgu.gov.ph');
 define('SMTP_HOST', 'smtp.gmail.com');
 define('SMTP_PORT', 587);
 define('SMTP_USERNAME', 'canaskentjohn@gmail.com');        
-define('SMTP_PASSWORD', 'hckmkroawdryatwt');   
+define('SMTP_PASSWORD', 'aghpvxftnhhewjlz');   
 define('SMTP_FROM_EMAIL', 'canaskentjohn@gmail.com');       
 define('SMTP_FROM_NAME', 'Cemetery Records System');    
 define('SMTP_DEBUG', false);                             

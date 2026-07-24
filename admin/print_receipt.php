@@ -1,13 +1,12 @@
 <?php
 /**
- * Print Receipt
+ * Print Receipt — Official Receipt (Accountable Form No. 51 style)
  * Cemetery Records & Payment Management System
  * Bayan ng Oton, Lalawigan ng Iloilo
  *
- * FIXED:
- *  - Includes LGU logo (oton.png)
- *  - Shows maintenance partial payment status
- *  - Clean printable layout
+ * Visually modeled after the physical LGU Treasurer's "Official Receipt"
+ * (Accountable Form No. 51, Revised January 1992) booklet used by the
+ * Province of Iloilo / Municipality of Oton Office of the Treasurer.
  */
 
 require_once __DIR__ . '/../config/database.php';
@@ -26,12 +25,12 @@ $autoPrint = (int)($_GET['autoprint']  ?? 0);
 $payment = null;
 $record  = null;
 
-// Load payment
+// ── Load payment ──────────────────────────────────────────────────────────────
 if ($paymentId > 0) {
     $db->query("
         SELECT p.*, cr.record_code, cr.deceased_name, cr.block, cr.lot, cr.layer,
-               cr.grave_type, cr.date_of_burial AS burial_date, cr.payer_name AS rec_payer,
-               cr.payer_contact, cr.address, cr.email,
+               cr.grave_type, cr.date_of_burial AS burial_date,
+               cr.payer_name AS rec_payer, cr.payer_contact, cr.address, cr.email,
                u.email AS created_by_email
         FROM payments p
         JOIN cemetery_records cr ON p.record_id = cr.id
@@ -43,7 +42,7 @@ if ($paymentId > 0) {
     if ($payment) $recordId = (int)$payment['record_id'];
 }
 
-// Load record
+// ── Load record ───────────────────────────────────────────────────────────────
 if ($recordId > 0) {
     $db->query("SELECT * FROM cemetery_records WHERE id = :id");
     $db->bind(':id', $recordId);
@@ -52,8 +51,8 @@ if ($recordId > 0) {
     if (!$payment && $record) {
         $db->query("
             SELECT p.*, cr.record_code, cr.deceased_name, cr.block, cr.lot, cr.layer,
-                   cr.grave_type, cr.date_of_burial AS burial_date, cr.payer_name AS rec_payer,
-                   cr.payer_contact, cr.address, cr.email,
+                   cr.grave_type, cr.date_of_burial AS burial_date,
+                   cr.payer_name AS rec_payer, cr.payer_contact, cr.address, cr.email,
                    u.email AS created_by_email
             FROM payments p
             JOIN cemetery_records cr ON p.record_id = cr.id
@@ -65,7 +64,7 @@ if ($recordId > 0) {
         $payment = $db->single();
     }
 
-    // Per-type summary
+    // Per-type totals
     $db->query("
         SELECT
             COALESCE(SUM(CASE WHEN particulars='New Niche'       THEN amount ELSE 0 END),0) AS niche_paid,
@@ -78,17 +77,45 @@ if ($recordId > 0) {
 }
 
 if (!$payment || !$record) {
-    echo '<div style="font-family:sans-serif;padding:2rem;color:red;">Receipt not found. <a href="payments_history.php">Go back</a>.</div>';
+    echo '<div style="font-family:sans-serif;padding:2rem;color:#c00;">Receipt not found. <a href="payments_history.php">Go back</a>.</div>';
     exit;
 }
 
-$siteName     = defined('SITE_NAME') ? SITE_NAME : 'Cemetery Records Management System';
-$lguName      = 'LGU Bayan ng Oton, Iloilo';
-$logoPath     = __DIR__ . '/../assets/oton.png';
-$logoBase64   = '';
-if (file_exists($logoPath)) {
-    $logoBase64 = 'data:image/png;base64,' . base64_encode(file_get_contents($logoPath));
+// ── Pull every confirmed payment line sharing this OR# (Nature of Collection rows) ──
+$lineItems = [];
+$orNumber  = $payment['or_number'] ?? '';
+if (!empty($orNumber)) {
+    $db->query("
+        SELECT particulars, amount, coverage_year
+        FROM payments
+        WHERE record_id = :rid AND or_number = :orno AND status = 'confirmed'
+        ORDER BY id ASC
+    ");
+    $db->bind(':rid', $recordId);
+    $db->bind(':orno', $orNumber);
+    $lineItems = $db->resultSet() ?? [];
 }
+if (empty($lineItems)) {
+    $lineItems = [[
+        'particulars'   => $payment['particulars'] ?? '—',
+        'amount'        => $payment['amount'] ?? 0,
+        'coverage_year' => $payment['coverage_year'] ?? null,
+    ]];
+}
+$grandTotal = array_sum(array_map(fn($l) => floatval($l['amount']), $lineItems));
+
+// ── Amounts ───────────────────────────────────────────────────────────────────
+$siteName   = defined('SITE_NAME') ? SITE_NAME : 'Cemetery Records Management System';
+$province   = 'Iloilo';
+
+$logoPath   = __DIR__ . '/../assets/oton.png';
+$logoBase64 = file_exists($logoPath)
+    ? 'data:image/png;base64,' . base64_encode(file_get_contents($logoPath))
+    : '';
+$sealPath   = __DIR__ . '/../assets/iloilo_seal.png';
+$sealBase64 = file_exists($sealPath)
+    ? 'data:image/png;base64,' . base64_encode(file_get_contents($sealPath))
+    : '';
 
 $nicheDue  = floatval($record['total_due'] ?? 0);
 $maintDue  = floatval($record['maintenance_due'] ?? (defined('DEFAULT_MAINTENANCE_FEE') ? DEFAULT_MAINTENANCE_FEE : 500));
@@ -102,7 +129,40 @@ $nicheBalance  = max(0, $nicheDue  - $nichePaid);
 $maintBalance  = max(0, $maintDue  - $maintPaid);
 $exhumeBalance = max(0, $exhumeDue - $exhumePaid);
 
-$isPartialMaint = ($payment['particulars'] === 'Maintenance Fee') && $maintBalance > 0;
+$isPartialMaint = in_array('Maintenance Fee', array_column($lineItems, 'particulars')) && $maintBalance > 0;
+
+$payMethod = strtolower($payment['payment_method'] ?? 'cash');
+
+// Number to words — pure PHP, no intl extension needed
+function _n2w_chunk(int $n): string {
+    static $ones = ['','ONE','TWO','THREE','FOUR','FIVE','SIX','SEVEN','EIGHT','NINE',
+                    'TEN','ELEVEN','TWELVE','THIRTEEN','FOURTEEN','FIFTEEN','SIXTEEN',
+                    'SEVENTEEN','EIGHTEEN','NINETEEN'];
+    static $tens = ['','','TWENTY','THIRTY','FORTY','FIFTY','SIXTY','SEVENTY','EIGHTY','NINETY'];
+    if ($n === 0) return '';
+    if ($n < 20)  return $ones[$n];
+    if ($n < 100) return $tens[(int)($n/10)] . ($n%10 ? ' '.$ones[$n%10] : '');
+    return $ones[(int)($n/100)] . ' HUNDRED' . ($n%100 ? ' '._n2w_chunk($n%100) : '');
+}
+function amountInWords(float $amount): string {
+    $p = (int)$amount;
+    $c = (int)(round($amount - $p, 2) * 100);
+    if ($p === 0) { $w = 'ZERO'; }
+    else {
+        $parts = [];
+        $b = (int)($p/1000000000); $p %= 1000000000;
+        $m = (int)($p/1000000);    $p %= 1000000;
+        $t = (int)($p/1000);       $p %= 1000;
+        if ($b) $parts[] = _n2w_chunk($b).' BILLION';
+        if ($m) $parts[] = _n2w_chunk($m).' MILLION';
+        if ($t) $parts[] = _n2w_chunk($t).' THOUSAND';
+        if ($p) $parts[] = _n2w_chunk($p);
+        $w = implode(' ', $parts);
+    }
+    return $w.' PESOS'.($c > 0 ? ' AND '.$c.'/100' : ' ONLY');
+}
+$amountWords = amountInWords((float)$grandTotal);
+$datePaidFmt = !empty($payment['date_paid']) ? date('n/j/y', strtotime($payment['date_paid'])) : date('n/j/y');
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -111,310 +171,421 @@ $isPartialMaint = ($payment['particulars'] === 'Maintenance Fee') && $maintBalan
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Official Receipt — <?= htmlspecialchars($payment['or_number'] ?? 'Receipt') ?></title>
 <style>
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: 'Segoe UI', Arial, sans-serif; background: #f0f0f0; color: #1e293b; font-size: 14px; }
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
-.screen-controls {
-    background: #1e3a5f; color: #fff; padding: 12px 24px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+body {
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+    background: #6b6b6b;
+    color: #1a1a1a;
+    font-size: 12px;
 }
-.screen-controls h6 { margin: 0; font-size: .9rem; }
-.btn-print { background: #10b981; color: #fff; border: none; padding: 8px 20px;
-  border-radius: 8px; font-weight: 700; cursor: pointer; font-size: .85rem; }
-.btn-back  { background: rgba(255,255,255,.2); color: #fff; border: 1px solid rgba(255,255,255,.4);
-  padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: .85rem;
-  text-decoration: none; }
 
-.receipt-wrapper { max-width: 760px; margin: 24px auto; background: #fff;
-  border-radius: 12px; overflow: hidden; box-shadow: 0 8px 32px rgba(0,0,0,.15); }
-
-/* ── HEADER ── */
-.receipt-header {
-    background: #1e3a5f; color: #fff;
-    padding: 24px 32px; display: flex; align-items: center; gap: 20px;
+/* ── Screen toolbar ───────────────────────────────────────── */
+.toolbar {
+    background: #003366;
+    color: #fff;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
 }
-.lgu-logo { width: 70px; height: 70px; border-radius: 50%;
-  border: 3px solid rgba(255,255,255,.4); object-fit: cover; flex-shrink: 0; }
-.lgu-logo-placeholder { width: 70px; height: 70px; border-radius: 50%;
-  background: rgba(255,255,255,.2); display: flex; align-items: center; justify-content: center;
-  font-size: 1.8rem; flex-shrink: 0; }
-.receipt-header-text h1 { font-size: 1.1rem; font-weight: 800; color: #fff; margin: 0; }
-.receipt-header-text p  { font-size: .8rem; color: rgba(255,255,255,.8); margin: 2px 0 0; }
-
-.official-receipt-bar {
-    background: linear-gradient(90deg, #10b981, #059669);
-    padding: 10px 32px;
-    display: flex; align-items: center; justify-content: space-between;
+.toolbar-btns { display: flex; gap: 8px; }
+.btn {
+    padding: 7px 18px; border-radius: 4px; border: none;
+    cursor: pointer; font-size: 12px; font-weight: 700;
+    text-decoration: none; display: inline-block;
 }
-.official-receipt-bar .title { color: #fff; font-size: 1rem; font-weight: 800; letter-spacing: .5px; text-transform: uppercase; }
-.official-receipt-bar .or-num { color: #fff; font-family: 'Courier New', monospace; font-size: .9rem; font-weight: 700; }
+.btn-print { background: #f5a623; color: #003366; }
+.btn-back  { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.5); }
 
-/* ── BODY ── */
-.receipt-body { padding: 28px 32px; }
-
-.info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
-.info-section h4 { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
-  color: #94a3b8; margin-bottom: 10px; }
-.info-row { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid #f1f5f9; font-size: .84rem; }
-.info-row:last-child { border-bottom: none; }
-.info-label { color: #64748b; }
-.info-value { font-weight: 600; color: #1e293b; text-align: right; max-width: 60%; }
-
-.payment-detail { background: #f8fafc; border-radius: 10px; padding: 18px 22px; margin-bottom: 20px; border: 1px solid #e2e8f0; }
-.payment-detail h4 { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: #94a3b8; margin-bottom: 12px; }
-.amount-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-bottom: 1px solid #e2e8f0; }
-.amount-row:last-child { border-bottom: none; }
-.amount-row.total { border-top: 2px solid #1e3a5f; margin-top: 6px; padding-top: 10px; }
-.amount-row.total .amount-label { font-weight: 800; color: #1e293b; font-size: .95rem; }
-.amount-row.total .amount-value { font-weight: 900; color: #10b981; font-size: 1.2rem; font-family: 'Courier New', monospace; }
-.amount-label { color: #475569; font-size: .84rem; }
-.amount-value { font-weight: 700; font-size: .88rem; font-family: 'Courier New', monospace; }
-
-.partial-notice { background: #fef9c3; border: 1.5px solid #f59e0b; border-radius: 8px;
-  padding: 10px 14px; font-size: .8rem; color: #92400e; margin-bottom: 16px; }
-
-.balance-summary { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; margin-bottom: 20px; }
-.bal-card { background: #f0fdf4; border-radius: 8px; padding: 10px 14px; text-align: center;
-  border: 1px solid #bbf7d0; }
-.bal-card.has-balance { background: #fef2f2; border-color: #fca5a5; }
-.bal-card .bal-label { font-size: .68rem; text-transform: uppercase; color: #64748b; letter-spacing: .06em; }
-.bal-card .bal-value { font-size: 1rem; font-weight: 900; color: #15803d; font-family: monospace; }
-.bal-card.has-balance .bal-value { color: #dc2626; }
-
-/* ── SIGNATURES ── */
-.signatures { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 20px; margin-top: 28px; }
-.sig-box { text-align: center; }
-.sig-line { border-bottom: 1.5px solid #94a3b8; margin-bottom: 6px; height: 40px; }
-.sig-label { font-size: .72rem; color: #64748b; }
-.sig-name  { font-size: .78rem; font-weight: 700; color: #1e293b; }
-
-/* ── FOOTER ── */
-.receipt-footer { background: #f8fafc; border-top: 1px solid #e2e8f0;
-  padding: 14px 32px; text-align: center; font-size: .72rem; color: #94a3b8; }
-
-/* ── STATUS STAMP ── */
-.status-stamp {
-    position: absolute; top: 40px; right: 40px;
-    border: 3px solid #10b981; color: #10b981;
-    border-radius: 6px; padding: 4px 12px; font-size: 1rem; font-weight: 900;
-    letter-spacing: 2px; transform: rotate(-15deg); opacity: .8; pointer-events: none;
+/* ── Page / sheet that holds the two stub copies stacked, like a booklet ── */
+.sheet {
+    width: 190mm;
+    min-height: 277mm;
+    margin: 20px auto;
+    background: #6b6b6b;
+    padding: 10mm 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10mm;
 }
-.status-stamp.partial { border-color: #f59e0b; color: #f59e0b; }
 
-.receipt-page { position: relative; }
+/* ── Single receipt stub (clean white card, navy rule lines) ── */
+.stub {
+    width: 100%;
+    background: #ffffff;
+    border: 1.6px solid #16224a;
+    border-radius: 10px;
+    padding: 10px;
+    position: relative;
+}
 
+.copy-tag {
+    text-align: center;
+    font-size: 9px;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    color: #16224a;
+    font-weight: 700;
+    margin-bottom: 5px;
+}
+
+.stub-inner {
+    border: 1.2px solid #16224a;
+    border-radius: 6px;
+    padding: 12px 16px 16px;
+}
+
+/* ── Header block ─────────────────────────────────────────── */
+.hdr {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: center;
+    border-bottom: 1.3px solid #16224a;
+    padding-bottom: 8px;
+    margin-bottom: 7px;
+}
+.hdr .seal {
+    width: 58px; height: 58px;
+    flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 50%;
+    border: 1.3px solid #16224a;
+    background: #ffffff;
+    font-size: 22px;
+    overflow: hidden;
+}
+.hdr .seal img { width: 100%; height: 100%; object-fit: contain; }
+.hdr .titles { flex: 1; }
+.hdr .or-title {
+    font-weight: 900; font-size: 22px; letter-spacing: 2.5px;
+    text-transform: uppercase; color: #16224a;
+}
+.hdr .rep { font-size: 13px; color: #16224a; margin-top: 2px; }
+.hdr .province { font-weight: 700; font-size: 15px; font-style: italic; color: #16224a; }
+.hdr .office { font-weight: 900; font-size: 16px; letter-spacing: .4px; color: #16224a; margin-top: 2px; }
+.hdr .muni {
+    margin-top: 3px; font-size: 17px; color: #16224a; font-weight: 700;
+    font-family: 'Brush Script MT', cursive; font-style: italic;
+}
+
+/* ── Form-no / Date / Duplicate / IP No grid ─────────────────── */
+.meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border: 1.3px solid #16224a;
+    border-radius: 8px;
+    margin-bottom: 7px;
+    overflow: hidden;
+}
+.meta-grid .cell {
+    padding: 6px 10px;
+    border-right: 1px solid #16224a;
+    border-bottom: 1px solid #16224a;
+}
+.meta-grid .cell:nth-child(2n) { border-right: none; }
+.meta-grid .cell:nth-last-child(-n+2) { border-bottom: none; }
+.meta-grid .lbl { font-size: 10px; color: #16224a; text-transform: uppercase; letter-spacing: .5px; }
+.meta-grid .lbl-small { font-size: 9.5px; line-height: 1.3; color: #16224a; }
+.meta-grid .val { font-size: 16px; font-weight: 700; color: #16224a; font-family: 'Courier New', monospace; }
+.meta-grid .dup { font-weight: 900; font-size: 16px; letter-spacing: 1.5px; color: #16224a; }
+
+/* ── Payor box ─────────────────────────────────────────────── */
+.payor-box {
+    border: 1.3px solid #16224a;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin-bottom: 7px;
+}
+.payor-box .lbl { font-size: 10px; color: #16224a; text-transform: uppercase; letter-spacing: .5px; }
+.payor-box .val { font-size: 16px; font-weight: 700; color: #16224a; line-height: 1.3; }
+.payor-box .sub { font-size: 13px; color: #16224a; }
+
+/* ── Nature of collection table ──────────────────────────── */
+.noc {
+    border: 1.3px solid #16224a;
+    border-radius: 8px;
+    margin-bottom: 7px;
+    overflow: hidden;
+}
+.noc-head {
+    display: grid;
+    grid-template-columns: 1fr 50mm 35mm;
+    border-bottom: 1.3px solid #16224a;
+}
+.noc-head div {
+    font-size: 9.5px; text-transform: uppercase; letter-spacing: .4px;
+    color: #16224a; padding: 5px 8px; border-right: 1px solid #16224a;
+}
+.noc-head div:last-child { border-right: none; text-align: right; }
+.noc-body {
+    display: grid;
+    grid-template-columns: 1fr 50mm 35mm;
+    min-height: 28mm;
+}
+.noc-col-1, .noc-col-2, .noc-col-3 {
+    padding: 6px 8px;
+    border-right: 1px solid #16224a;
+    font-size: 14px;
+    color: #16224a;
+}
+.noc-col-3 { border-right: none; text-align: right; font-family: 'Courier New', monospace; }
+.noc-row { font-weight: 700; }
+.noc-deceased { font-size: 12px; color: #16224a; margin-top: 4px; }
+.noc-deceased .lbl { font-size: 9.5px; text-transform: uppercase; color: #16224a; display: block; }
+.noc-total-row {
+    display: grid;
+    grid-template-columns: 1fr 50mm 35mm;
+    border-top: 1.3px solid #16224a;
+}
+.noc-total-row .lbl-cell {
+    grid-column: 1 / 3;
+    padding: 6px 8px;
+    text-align: right;
+    font-size: 12px;
+    font-weight: 800;
+    text-transform: uppercase;
+    color: #16224a;
+    border-right: 1px solid #16224a;
+}
+.noc-total-row .amt-cell {
+    padding: 6px 8px;
+    text-align: right;
+    font-weight: 900;
+    font-size: 17px;
+    font-family: 'Courier New', monospace;
+    color: #16224a;
+}
+
+/* ── Amount in words ──────────────────────────────────────── */
+.aiw-box {
+    border: 1.3px solid #16224a;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin-bottom: 7px;
+}
+.aiw-box .lbl { font-size: 10px; color: #16224a; text-transform: uppercase; letter-spacing: .5px; }
+.aiw-box .val { font-size: 15px; font-weight: 700; color: #16224a; line-height: 1.35; }
+
+/* ── Received via / payment method ───────────────────────── */
+.recv-box {
+    border: 1.3px solid #16224a;
+    border-radius: 8px;
+    padding: 7px 10px;
+    margin-bottom: 7px;
+    font-size: 12px;
+}
+.recv-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.recv-row .recv-lbl { font-weight: 800; color: #16224a; text-transform: uppercase; font-size: 11px; margin-right: 2px; }
+.chk { display: inline-flex; align-items: center; gap: 3px; color: #16224a; }
+.chk .box {
+    width: 12px; height: 12px; border: 1.2px solid #16224a; display: inline-block; flex-shrink: 0;
+    text-align: center; line-height: 11px; font-size: 10px; font-weight: 900;
+}
+.recv-line { font-size: 11px; color: #16224a; border-top: 1px dashed #16224a; padding-top: 4px; margin-top: 4px; }
+.recv-line .lbl { text-transform: uppercase; color: #16224a; font-size: 9.5px; }
+
+/* ── Status stamp ─────────────────────────────────────────── */
+.stub-stamp {
+    position: absolute;
+    top: 20%; right: 22mm;
+    font-size: 20px; font-weight: 900;
+    letter-spacing: 4px;
+    border: 3px solid;
+    padding: 3px 10px;
+    border-radius: 5px;
+    transform: rotate(-16deg);
+    opacity: .6;
+    pointer-events: none;
+}
+.stamp-paid    { color: #0a6b2e; border-color: #0a6b2e; }
+.stamp-partial { color: #b35a00; border-color: #b35a00; }
+
+/* ── Signature line ───────────────────────────────────────── */
+.sig-row {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    margin-top: 9px; font-size: 11px; color: #16224a;
+}
+.sig-row .sig-cell { text-align: center; width: 46%; }
+.sig-row .sig-line { border-top: 1px solid #16224a; margin-top: 20px; padding-top: 3px; }
+
+.stub-footer {
+    margin-top: 7px;
+    text-align: center;
+    font-size: 10px;
+    color: #16224a;
+    letter-spacing: .3px;
+}
+
+/* ── Perforation divider between the two stubs ──────────────── */
+.perf-divider {
+    width: 100%;
+    border-top: 2px dashed #c9ccd6;
+    position: relative;
+}
+
+/* ── Print styles ─────────────────────────────────────────── */
 @media print {
     body { background: #fff; }
-    .screen-controls { display: none !important; }
-    .receipt-wrapper { box-shadow: none; border-radius: 0; margin: 0; }
-    .receipt-page { page-break-inside: avoid; }
+    .toolbar { display: none !important; }
+    .sheet {
+        margin: 0; background: #fff;
+        width: 100%; min-height: auto; padding: 6mm 0; gap: 6mm;
+    }
+    @page { size: A4 portrait; margin: 8mm; }
 }
 </style>
 </head>
 <body>
 
-<!-- Screen Controls -->
-<div class="screen-controls">
-    <div>
-        <h6><i>🖨️</i> Print Receipt — <?= htmlspecialchars($payment['or_number'] ?? 'Receipt') ?></h6>
-    </div>
-    <div style="display:flex;gap:10px;">
-        <a href="javascript:history.back()" class="btn-back">← Back</a>
-        <button class="btn-print" onclick="window.print()">🖨️ Print</button>
+<!-- ── Toolbar (screen only) ──────────────────────────────────────────────── -->
+<div class="toolbar">
+    <span>🖨️ &nbsp;Official Receipt — <?= htmlspecialchars($payment['or_number'] ?? 'Receipt') ?></span>
+    <div class="toolbar-btns">
+        <a href="javascript:history.back()" class="btn btn-back">← Back</a>
+        <button class="btn btn-print" onclick="window.print()">🖨️ Print Receipt</button>
     </div>
 </div>
 
-<!-- Receipt -->
-<div class="receipt-wrapper">
-<div class="receipt-page">
-
-    <?php if ($isPartialMaint): ?>
-    <div class="status-stamp partial">PARTIAL</div>
-    <?php else: ?>
-    <div class="status-stamp">PAID</div>
+<!-- ── Sheet holding ORIGINAL + DUPLICATE stub stacked vertically ────────────────── -->
+<div class="sheet">
+<?php
+$copies = ['ORIGINAL', 'DUPLICATE'];
+foreach ($copies as $i => $copyLabel):
+    if ($i > 0): ?>
+    <div class="perf-divider"></div>
     <?php endif; ?>
+    <div class="stub">
+        <div class="copy-tag"><?= $copyLabel ?> COPY</div>
+        <div class="stub-inner">
 
-    <!-- Header -->
-    <div class="receipt-header">
-        <?php if ($logoBase64): ?>
-        <img src="<?= $logoBase64 ?>" alt="Oton LGU Seal" class="lgu-logo">
-        <?php else: ?>
-        <div class="lgu-logo-placeholder">🏛</div>
-        <?php endif; ?>
-        <div class="receipt-header-text">
-            <h1><?= htmlspecialchars($siteName) ?></h1>
-            <p><?= htmlspecialchars($lguName) ?></p>
-            <?php if (!empty($record['address'])): ?>
-            <p style="font-size:.75rem;"><?= htmlspecialchars($record['address']) ?></p>
-            <?php endif; ?>
-        </div>
-    </div>
-
-    <!-- OR Bar -->
-    <div class="official-receipt-bar">
-        <div class="title"><i>📄</i> Official Receipt</div>
-        <div class="or-num">OR# <?= htmlspecialchars($payment['or_number'] ?? 'N/A') ?></div>
-    </div>
-
-    <div class="receipt-body">
-
-        <!-- Partial Notice -->
-        <?php if ($isPartialMaint): ?>
-        <div class="partial-notice">
-            <strong>⚠️ Partial Maintenance Payment.</strong>
-            Remaining maintenance balance: <strong>₱<?= number_format($maintBalance,2) ?></strong>.
-            Please continue payments until fully settled.
-        </div>
-        <?php endif; ?>
-
-        <!-- Info Grid -->
-        <div class="info-grid">
-            <!-- Record Info -->
-            <div class="info-section">
-                <h4>Cemetery Record</h4>
-                <div class="info-row">
-                    <span class="info-label">Record Code</span>
-                    <span class="info-value"><?= htmlspecialchars($payment['record_code']) ?></span>
-                </div>
-                <div class="info-row">
-                    <span class="info-label">Deceased Name</span>
-                    <span class="info-value"><?= htmlspecialchars($payment['deceased_name']) ?></span>
-                </div>
-                <div class="info-row">
-                    <span class="info-label">Block / Lot</span>
-                    <span class="info-value">Blk <?= htmlspecialchars($record['block']??'—') ?> · Lot <?= htmlspecialchars($record['lot']??'—') ?></span>
-                </div>
-                <?php if (!empty($record['layer'])): ?>
-                <div class="info-row">
-                    <span class="info-label">Layer</span>
-                    <span class="info-value"><?= htmlspecialchars($record['layer']) ?></span>
-                </div>
-                <?php endif; ?>
-                <?php if (!empty($record['date_of_burial'])): ?>
-                <div class="info-row">
-                    <span class="info-label">Date of Burial</span>
-                    <span class="info-value"><?= date('M j, Y', strtotime($record['date_of_burial'])) ?></span>
-                </div>
-                <?php endif; ?>
+            <div class="stub-stamp <?= $isPartialMaint ? 'stamp-partial' : 'stamp-paid' ?>">
+                <?= $isPartialMaint ? 'PARTIAL' : 'PAID' ?>
             </div>
 
-            <!-- Payer Info -->
-            <div class="info-section">
-                <h4>Payer Information</h4>
-                <div class="info-row">
-                    <span class="info-label">Payer Name</span>
-                    <span class="info-value"><?= htmlspecialchars($payment['payer_name'] ?? $record['payer_name'] ?? '—') ?></span>
+            <!-- Header -->
+            <div class="hdr">
+                <div class="seal">
+                    <?= $logoBase64 ? '<img src="'.$logoBase64.'" alt="Oton Seal">' : '🛡' ?>
                 </div>
-                <?php if (!empty($record['payer_contact'])): ?>
-                <div class="info-row">
-                    <span class="info-label">Contact</span>
-                    <span class="info-value"><?= htmlspecialchars($record['payer_contact']) ?></span>
+                <div class="titles">
+                    <div class="or-title">Official Receipt</div>
+                    <div class="rep">Republic of the Philippines</div>
+                    <div class="province">Province of <?= htmlspecialchars($province) ?></div>
+                    <div class="office">OFFICE OF THE TREASURER</div>
+                    <div class="muni">Oton</div>
                 </div>
-                <?php endif; ?>
+                <div class="seal">
+                    <?= $sealBase64 ? '<img src="'.$sealBase64.'" alt="Province Seal">' : '🏛' ?>
+                </div>
+            </div>
+
+            <!-- Form No / Date / Duplicate / IP No -->
+            <div class="meta-grid">
+                <div class="cell">
+                    <div class="lbl-small">Accountable Form No. 51<br>Revised January, 1992</div>
+                </div>
+                <div class="cell" style="text-align:center;">
+                    <div class="dup"><?= $copyLabel ?></div>
+                </div>
+                <div class="cell">
+                    <div class="lbl">Date</div>
+                    <div class="val"><?= htmlspecialchars($datePaidFmt) ?></div>
+                </div>
+                <div class="cell">
+                    <div class="lbl">IP No.</div>
+                    <div class="val"><?= htmlspecialchars($payment['or_number'] ?? 'N/A') ?></div>
+                </div>
+            </div>
+
+            <!-- Payor -->
+            <div class="payor-box">
+                <div class="lbl">Payor</div>
+                <div class="val"><?= htmlspecialchars($payment['payer_name'] ?? $record['payer_name'] ?? '—') ?></div>
                 <?php if (!empty($record['address'])): ?>
-                <div class="info-row">
-                    <span class="info-label">Address</span>
-                    <span class="info-value"><?= htmlspecialchars($record['address']) ?></span>
-                </div>
+                    <div class="sub"><?= htmlspecialchars($record['address']) ?></div>
                 <?php endif; ?>
-                <div class="info-row">
-                    <span class="info-label">Date of Payment</span>
-                    <span class="info-value"><?= !empty($payment['date_paid']) ? date('M j, Y', strtotime($payment['date_paid'])) : date('M j, Y') ?></span>
+            </div>
+
+            <!-- Nature of Collection -->
+            <div class="noc">
+                <div class="noc-head">
+                    <div>Nature of Collection</div>
+                    <div>Fund &amp; Account Code</div>
+                    <div>Amount</div>
                 </div>
-                <div class="info-row">
-                    <span class="info-label">Coverage Year</span>
-                    <span class="info-value"><?= htmlspecialchars($payment['coverage_year'] ?? date('Y')) ?></span>
+                <div class="noc-body" style="display:block;">
+                    <?php foreach ($lineItems as $li): ?>
+                    <div class="noc-body" style="min-height:auto;">
+                        <div class="noc-col-1 noc-row">
+                            <?= htmlspecialchars($li['particulars']) ?>
+                            <?php if (!empty($li['coverage_year'])): ?>
+                                <span style="font-weight:400;color:#16224a;"> (<?= htmlspecialchars($li['coverage_year']) ?>)</span>
+                            <?php endif; ?>
+                        </div>
+                        <div class="noc-col-2">&nbsp;</div>
+                        <div class="noc-col-3">₱<?= number_format((float)$li['amount'], 2) ?></div>
+                    </div>
+                    <?php endforeach; ?>
+                    <div class="noc-deceased" style="padding:5px 8px;">
+                        <span class="lbl">Deceased</span>
+                        <?= htmlspecialchars($payment['deceased_name'] ?? $record['deceased_name'] ?? '—') ?>
+                        &nbsp;·&nbsp; Blk <?= htmlspecialchars($record['block'] ?? '—') ?> Lot <?= htmlspecialchars($record['lot'] ?? '—') ?>
+                    </div>
+                </div>
+                <div class="noc-total-row">
+                    <div class="lbl-cell">Total</div>
+                    <div class="amt-cell">₱<?= number_format($grandTotal, 2) ?></div>
                 </div>
             </div>
+
+            <!-- Amount in words -->
+            <div class="aiw-box">
+                <div class="lbl">Amount in Words</div>
+                <div class="val"><?= htmlspecialchars($amountWords) ?></div>
+            </div>
+
+            <!-- Received via -->
+            <div class="recv-box">
+                <div class="recv-row">
+                    <span class="recv-lbl">Received:</span>
+                    <span class="chk"><span class="box"><?= $payMethod === 'cash' ? '✓' : '' ?></span> Cash</span>
+                    <span class="chk"><span class="box"><?= $payMethod === 'treasury warrant' ? '✓' : '' ?></span> Treasury Warrant</span>
+                    <span class="chk"><span class="box"><?= $payMethod === 'check' ? '✓' : '' ?></span> Check</span>
+                    <span class="chk"><span class="box"><?= $payMethod === 'money order' ? '✓' : '' ?></span> Money Order</span>
+                </div>
+                <div class="recv-line">
+                    <span class="lbl">Treasury Warrant / Check / Money Order — Order No.:</span>
+                    <?= htmlspecialchars($payment['reference_number'] ?? '') ?>
+                </div>
+                <div class="recv-line">
+                    <span class="lbl">Date of Treasury Warrant / Check / Money Order:</span>
+                    &nbsp;
+                </div>
+            </div>
+
+            <!-- Signatures -->
+            <div class="sig-row">
+                <div class="sig-cell">
+                    <div class="sig-line">Collecting Officer</div>
+                </div>
+                <div class="sig-cell">
+                    <div class="sig-line">Payor's Signature</div>
+                </div>
+            </div>
+
+            <div class="stub-footer">
+                Municipality of Oton · Province of Iloilo · <?= htmlspecialchars($siteName) ?>
+            </div>
+
         </div>
-
-        <!-- Payment Details -->
-        <div class="payment-detail">
-            <h4>Payment Details</h4>
-            <div class="amount-row">
-                <span class="amount-label">Payment Type</span>
-                <span class="amount-value"><?= htmlspecialchars($payment['particulars'] ?? '—') ?></span>
-            </div>
-            <div class="amount-row">
-                <span class="amount-label">Balance Before Payment</span>
-                <span class="amount-value">₱<?= number_format(floatval($payment['balance_before']??0),2) ?></span>
-            </div>
-            <div class="amount-row">
-                <span class="amount-label">Amount Paid (This Receipt)</span>
-                <span class="amount-value" style="color:#059669;">₱<?= number_format(floatval($payment['amount']),2) ?></span>
-            </div>
-            <div class="amount-row">
-                <span class="amount-label">Remaining Balance After</span>
-                <span class="amount-value" style="color:<?= floatval($payment['balance_after']??0)<=0?'#059669':'#dc2626' ?>;">
-                    ₱<?= number_format(floatval($payment['balance_after']??0),2) ?>
-                    <?= floatval($payment['balance_after']??0)<=0 ? ' ✓' : '' ?>
-                </span>
-            </div>
-            <div class="amount-row total">
-                <span class="amount-label">AMOUNT PAID</span>
-                <span class="amount-value">₱<?= number_format(floatval($payment['amount']),2) ?></span>
-            </div>
-            <?php if (!empty($payment['remarks'])): ?>
-            <div class="amount-row" style="border-top:1px dashed #e2e8f0;margin-top:8px;">
-                <span class="amount-label">Remarks</span>
-                <span class="amount-value" style="font-family:inherit;font-weight:400;color:#64748b;">
-                    <?= htmlspecialchars($payment['remarks']) ?>
-                </span>
-            </div>
-            <?php endif; ?>
-        </div>
-
-        <!-- Balance Summary per Type -->
-        <h4 style="font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8;margin-bottom:10px;">Account Balance Summary</h4>
-        <div class="balance-summary">
-            <div class="bal-card <?= $nicheBalance > 0 ? 'has-balance' : '' ?>">
-                <div class="bal-label">New Niche</div>
-                <div class="bal-value">₱<?= number_format($nicheBalance,2) ?></div>
-                <div style="font-size:.68rem;color:#94a3b8;">Balance</div>
-            </div>
-            <div class="bal-card <?= $maintBalance > 0 ? 'has-balance' : '' ?>">
-                <div class="bal-label">Maintenance</div>
-                <div class="bal-value">₱<?= number_format($maintBalance,2) ?></div>
-                <div style="font-size:.68rem;color:#94a3b8;">Balance</div>
-            </div>
-            <div class="bal-card <?= $exhumeBalance > 0 ? 'has-balance' : '' ?>">
-                <div class="bal-label">Exhume</div>
-                <div class="bal-value">₱<?= number_format($exhumeBalance,2) ?></div>
-                <div style="font-size:.68rem;color:#94a3b8;">Balance</div>
-            </div>
-        </div>
-
-        <!-- Signatures -->
-        <div class="signatures">
-            <div class="sig-box">
-                <div class="sig-line"></div>
-                <div class="sig-name"><?= htmlspecialchars($record['payer_name'] ?? '—') ?></div>
-                <div class="sig-label">Payer Signature / Date</div>
-            </div>
-            <div class="sig-box">
-                <div class="sig-line"></div>
-                <div class="sig-name">Cashier / Collector</div>
-                <div class="sig-label">Received By</div>
-            </div>
-            <div class="sig-box">
-                <div class="sig-line"></div>
-                <div class="sig-name">Cemetery Administrator</div>
-                <div class="sig-label">Approved By</div>
-            </div>
-        </div>
-
-    </div><!-- /receipt-body -->
-
-    <div class="receipt-footer">
-        <p><?= htmlspecialchars($siteName) ?> — <?= htmlspecialchars($lguName) ?></p>
-        <p>Receipt generated: <?= date('F j, Y g:i A') ?> · This is an official document. Keep for your records.</p>
-        <?php if (!empty($payment['created_by_email'])): ?>
-        <p>Processed by: <?= htmlspecialchars($payment['created_by_email']) ?></p>
-        <?php endif; ?>
     </div>
-
-</div><!-- /receipt-page -->
-</div><!-- /receipt-wrapper -->
+<?php endforeach; ?>
+</div>
 
 <?php if ($autoPrint): ?>
 <script>window.onload = function() { setTimeout(function() { window.print(); }, 800); };</script>
